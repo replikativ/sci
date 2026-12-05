@@ -12,6 +12,13 @@ SCI is used in [babashka](https://github.com/babashka/babashka),
 
 ## Unreleased
 
+## 0.15.60-replikativ.3
+
+Fork and retirement now visit built-in lazy caches with realizations in the
+affected world. Repeated experiments from a warm interpreter avoid scanning
+private lazy values created by earlier siblings. Inherited realizations
+continue to work across nested forks and retirement.
+
 ## 0.15.60-replikativ.2
 
 - **Security / sandbox fix: copy-time fork policy no longer depends on
