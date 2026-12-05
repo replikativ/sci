@@ -10,6 +10,94 @@
   (fork-value [this]
     "Return this value's realization in the child world."))
 
+;; A forked world never waits for, re-runs or shares a task still running in
+;; its parent. The copy section records which world-held trusted Futures were
+;; done when it read them (`*done-at-cut*`, an IdentityHashMap); without it
+;; their current state is used. Each Future is read at its own moment during
+;; the copy: task completion is not a SCI write, so related Futures are not
+;; part of one consistent cut.
+(def ^:no-doc ^:dynamic *done-at-cut* nil)
+
+#?(:clj
+   (defn- exact-trusted-future-class? [^Class c]
+     (or (identical? c java.util.concurrent.FutureTask)
+         (identical? c java.util.concurrent.CompletableFuture))))
+
+#?(:clj
+   (def ^:private future-call-delegate-fields
+     ;; the future-call wrapper class -> its captured `fut` field (or ::none)
+     (java.util.concurrent.ConcurrentHashMap.)))
+
+#?(:clj
+   (defn- future-call-delegate
+     "The Future a clojure.core/future wrapper delegates to, read from its
+      captured field (no method of it is called), or nil."
+     [value]
+     (let [c (class value)
+           field (or (.get ^java.util.concurrent.ConcurrentHashMap future-call-delegate-fields c)
+                     (let [f (try (doto (.getDeclaredField ^Class c "fut")
+                                    (.setAccessible true))
+                                  (catch Exception _ ::none))]
+                       (.put ^java.util.concurrent.ConcurrentHashMap future-call-delegate-fields c f)
+                       f))]
+       (when (instance? java.lang.reflect.Field field)
+         (.get ^java.lang.reflect.Field field value)))))
+
+#?(:clj
+   (defn ^:no-doc trusted-future?
+     "Futures whose isDone is a plain volatile read, safe to call while the
+      copy section excludes every writer: exactly FutureTask and
+      CompletableFuture (subclasses may override isDone), and a
+      clojure.core/future wrapper whose delegate (what the send-off
+      executor's submit returned) is exactly one of those. Any other Future's
+      isDone is host code and is never called by a fork."
+     [value]
+     (let [c (class value)]
+       (or (exact-trusted-future-class? c)
+           (and (.startsWith (.getName ^Class c) "clojure.core$future_call$reify")
+                (let [delegate (future-call-delegate value)]
+                  (and (some? delegate)
+                       (exact-trusted-future-class? (class delegate)))))))))
+
+#?(:clj
+   (defn- forked-future-error []
+     (ex-info "This future was still running when its SCI world was forked; its result exists only in the parent world."
+              {:type :sci/forked-future})))
+
+#?(:clj
+   (deftype ForkedFuture []
+     ;; The child's realization of a Future still pending or running at the
+     ;; cut: completed, not cancelled, and deref throws ex-data
+     ;; {:type :sci/forked-future}.
+     Forkable
+     (fork-value [this] this)
+     java.util.concurrent.Future
+     (get [_] (throw (forked-future-error)))
+     (get [_ _ _] (throw (forked-future-error)))
+     (isDone [_] true)
+     (isCancelled [_] false)
+     (cancel [_ _] false)
+     clojure.lang.IDeref
+     (deref [_] (throw (forked-future-error)))
+     clojure.lang.IBlockingDeref
+     (deref [_ _ _] (throw (forked-future-error)))
+     clojure.lang.IPending
+     (isRealized [_] true)))
+
+#?(:clj
+   (defn- fork-future
+     "A trusted Future done when the copy read it is shared: its value,
+      failure or cancellation can no longer change. Any other Future (pending,
+      or of an untrusted class) forks as a `ForkedFuture`; the parent's task
+      keeps running and is never waited for, re-run or asked anything."
+     [^java.util.concurrent.Future value]
+     (if (and (trusted-future? value)
+              (if-let [^java.util.IdentityHashMap done *done-at-cut*]
+                (.containsKey done value)
+                (.isDone value)))
+       value
+       (ForkedFuture.))))
+
 (defn- transient-value? [value]
   #?(:clj (instance? clojure.lang.ITransientCollection value)
      :cljs (satisfies? ITransientCollection value)
@@ -27,14 +115,16 @@
      ;; Portable concrete runtime types for these hosts still need auditing.
      :cljd false))
 
-(defn- affine-resource-kind [value]
+(defn ^:no-doc affine-resource-kind [value]
   #?(:clj
      (cond
        (instance? clojure.lang.LazySeq value) :lazy-seq
+       (instance? clojure.lang.Iterate value) :iterate
+       (instance? clojure.lang.Cycle value) :cycle
+       (instance? clojure.lang.IteratorSeq value) :iterator-seq
+       (instance? clojure.lang.EnumerationSeq value) :enumeration-seq
        (instance? clojure.lang.Delay value)
        (when-not (realized? value) :pending-delay)
-       (instance? java.util.concurrent.Future value)
-       (when-not (.isDone ^java.util.concurrent.Future value) :pending-future)
        (instance? java.io.Closeable value) :closeable
        (instance? java.lang.AutoCloseable value) :auto-closeable
        (instance? java.util.Iterator value) :iterator
@@ -78,6 +168,9 @@
      :cljs
      (cond
        (instance? cljs.core/LazySeq value) :lazy-seq
+       (instance? cljs.core/Iterate value) :iterate
+       (instance? cljs.core/Cycle value) :cycle
+       (instance? cljs.core/ES6IteratorSeq value) :iterator-seq
        (instance? cljs.core/Delay value)
        (when-not (realized? value) :pending-delay)
        (instance? js/Promise value) :promise
@@ -94,6 +187,9 @@
 (defn- default-fork-value [value]
   (let [affine-kind (affine-resource-kind value)]
     (cond
+      #?@(:clj [(instance? java.util.concurrent.Future value)
+                (fork-future value)])
+
       (transient-value? value)
       (throw (ex-info
               "Cannot fork a SCI world containing an affine transient collection. Provide :fork-fn to define an explicit policy."
@@ -111,7 +207,10 @@
               (str "Cannot fork a SCI world containing an affine or external host resource (" (name affine-kind) "). Implement Forkable or provide :fork-fn to define an explicit policy.")
               {:type ::affine-resource
                :resource-kind affine-kind
-               :resource value}))
+               ;; Error reporting must not realize a rejected lazy stream or
+               ;; consume an iterator just to print its exception data.
+               :resource-type #?(:cljd "opaque-host-resource"
+                                  :default (str (type value)))}))
 
       #?(:clj (and (some? value) (.isArray ^Class (class value)))
          :cljs (array? value)

@@ -6,9 +6,10 @@
    #?(:cljd [edamame.impl.cljd-reader-types :as rt]
       :default [clojure.tools.reader.reader-types :as rt])
    [edamame.core :as edamame]
+   [edamame.impl.parser :as edamame-impl]
    [sci.impl.interop :as interop]
-   [sci.impl.types :as types]
-   [sci.impl.utils :as utils]))
+   [sci.impl.utils :as utils]
+   [sci.impl.vars :as vars]))
 
 #?(:cljd nil :clj (set! *warn-on-reflection* true))
 
@@ -50,13 +51,6 @@
     :location? seq?
     :end-location false}))
 
-(defn var->sym [v]
-  (when-let [m (meta v)]
-    (when-let [var-name (:name m)]
-      (when-let [ns (:ns m)]
-        (symbol (str (types/getName ns))
-                (str var-name))))))
-
 (defn fully-qualify [ctx sym]
   (let [env @(:env ctx)
         sym-ns (when-let [n (namespace sym)]
@@ -71,9 +65,9 @@
           (let [sym-name-str (name sym)]
             (or (when-let [refers (:refers the-current-ns)]
                   (when-let [v (get refers sym)]
-                    (var->sym v)))
+                    (when (utils/var? v) (vars/toSymbol v))))
                 (when-let [v (get the-current-ns sym)]
-                  (var->sym v))
+                  (when (utils/var? v) (vars/toSymbol v)))
                 (when-let [types (:types the-current-ns)]
                   (when-let [v (get types sym)]
                     (symbol (str v))))
@@ -164,18 +158,19 @@
 (defn parse-next*
   "Parses the next form from r with options made by parse-opts."
   [r edamame-opts]
-  (try (let [v (edamame/parse-next r edamame-opts)]
-         (if (utils/kw-identical? v :edamame.core/eof)
+  (try (let [ir? (rt/indexing-reader? r)
+             ;; a top-level symbol gets the position before the form
+             ws (when ir? (edamame-impl/skip-whitespace nil r))]
+         (if (and ir? (nil? ws))
            eof
-           (if (and (symbol? v)
-                    (rt/indexing-reader? r))
-             (vary-meta v assoc
-                        :line (get-line-number r)
-                        :column (- (get-column-number r)
-                                   #?(:cljd (.-length (str v))
-                                      :clj (.length (str v))
-                                      :cljs (.-length (str v)))))
-             v)))
+           (let [line (when ir? (get-line-number r))
+                 column (when ir? (get-column-number r))
+                 v (edamame/parse-next r edamame-opts)]
+             (if (utils/kw-identical? v :edamame.core/eof)
+               eof
+               (if (and ir? (symbol? v))
+                 (vary-meta v assoc :line line :column column)
+                 v)))))
        (catch #?(:cljd cljd.core/ExceptionInfo
                  :clj clojure.lang.ExceptionInfo
                  :cljs cljs.core/ExceptionInfo) e

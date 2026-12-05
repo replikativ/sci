@@ -23,6 +23,31 @@
             (str "defrecord/deftype currently only support protocol implementations, found: " protocol-name))
         expr))))
 
+(defn ^:private merge-shared-methods
+  "Returns protocol-impls with each method impl moved to the first protocol in the same namespace with a method of that name."
+  [ctx protocol-impls]
+  (let [protocol-ns (fn [protocol-name]
+                      (let [p (@utils/eval-resolve-state ctx (:bindings ctx) protocol-name)
+                            p (if (utils/var? p) @p p)]
+                        (when (and (map? p) (not (:marker-setter p)))
+                          (:ns p))))]
+    (:groups
+     (reduce (fn [{:keys [groups owner]} [protocol-name & impls]]
+               (let [pns (protocol-ns protocol-name)
+                     idx (count groups)]
+                 (reduce (fn [acc impl]
+                           (let [k [pns (first impl)]
+                                 target (when pns (get (:owner acc) k))]
+                             (if target
+                               (update-in acc [:groups target] conj impl)
+                               (cond-> (update-in acc [:groups idx] conj impl)
+                                 pns (assoc-in [:owner k] idx)))))
+                         {:groups (conj groups [protocol-name])
+                          :owner owner}
+                         impls)))
+             {:groups [] :owner {}}
+             protocol-impls))))
+
 (defn hex-hash [this]
   #?(:cljd (.toRadixString (hash this) 16)
      :clj (Integer/toHexString (hash this))
@@ -35,7 +60,7 @@
                              (fn [this]
                                (str (types/type-impl this) "@" (hex-hash this)))})))
    :default
-   (do (defmulti to-string types/type-impl)
+   (do (defmulti to-string #?(:clj types/type-method-dispatch :cljs types/type-impl))
        (defmethod to-string :default [this]
          (let [t (types/type-impl this)]
            (str t "@"
@@ -43,21 +68,38 @@
 
 #?(:clj
    (do
-     (defmulti equals (fn [this _other]
-                        (types/type-impl this)))
+     (defmulti equals types/type-method-dispatch)
      (defmethod equals :default [this other]
        (identical? this other))))
 
 #?(:clj
    (do
-     (defmulti hashCode types/type-impl)
+     (defmulti hashCode types/type-method-dispatch)
      (defmethod hashCode :default [this]
        (System/identityHashCode this))))
+
+(defn retired-str
+  "The printed form of SCI type instance `v` whose type's home is retired:
+   built from the type's name (host field) and the identity, or a record's
+   fields, without calling user code."
+  [v]
+  (let [n (types/type-impl v)]
+    (if #?(:clj (instance? clojure.lang.IRecord v) :default (record? v))
+      (str "#" n (into {} v))
+      (str "#object[" n " 0x"
+           #?(:cljd "0"
+              :clj (Integer/toHexString (System/identityHashCode v))
+              :cljs (.toString (goog/getUid v) 16))
+           " \"retired SCI world\"]"))))
 
 (defn clojure-str [v]
   ;; #object[user.Foo 0x743e63ce "user.Foo@743e63ce"]
   (let [n (types/type-impl v)]
-    (str "#object[" n " 0x" (hex-hash v) " \"" (to-string v) "\"]")))
+    ;; admitted through rendering; a retired home prints without user code
+    (world/call-with-type-admitted
+     n
+     #(str "#object[" n " 0x" (hex-hash v) " \"" (to-string v) "\"]")
+     (fn [_] (retired-str v)))))
 
 (defprotocol SciPrintMethod
   (-sci-print-method [x w]))
@@ -73,12 +115,15 @@
      home registry value-slot]
   Object
   (toString [this]
-    (to-string this))
+    #?(:cljd (to-string this)
+       :clj (types/type-call to-string :sci.impl.deftype/toString type this)
+       :cljs (do (world/assert-type-usable! type)
+                 (to-string this))))
   #?@(:cljd []
       :clj [(equals [this other]
-              (sci.impl.deftype/equals this other))
+              (types/type-call sci.impl.deftype/equals :sci.impl.deftype/equals type this other))
             (hashCode [this]
-              (sci.impl.deftype/hashCode this))])
+              (types/type-call sci.impl.deftype/hashCode :sci.impl.deftype/hashCode type this))])
 
   sci.impl.types/SciTypeInstance
   (-get-type [_]
@@ -113,81 +158,83 @@
                (apply types/sci-invoke this args))]
       :clj [SciPrintMethod
             (-sci-print-method [this w]
-                               (if-let [rv type-meta]
-                                 (let [m (meta rv)]
-                                   (if-let [pm (:sci.impl/print-method m)]
-                                     (pm this w)
-                                     (.write ^java.io.Writer w ^String (clojure-str this))))
-                                 (.write ^java.io.Writer w ^String (clojure-str this))))
+                               ;; straight to the writer; a home already retired prints the fallback
+                               (world/print-to
+                                type w
+                                (fn [^java.io.Writer sw]
+                                  (if-let [pm (world/instance-print-method type-meta)]
+                                    (pm this sw)
+                                    (.write sw ^String (clojure-str this))))
+                                #(retired-str this)))
             clojure.lang.IFn
-            (invoke [this] (types/sci-invoke this))
-            (invoke [this a] (types/sci-invoke this a))
-            (invoke [this a b] (types/sci-invoke this a b))
-            (invoke [this a b c] (types/sci-invoke this a b c))
-            (invoke [this a b c d] (types/sci-invoke this a b c d))
-            (invoke [this a b c d e] (types/sci-invoke this a b c d e))
-            (invoke [this a b c d e f] (types/sci-invoke this a b c d e f))
-            (invoke [this a b c d e f g] (types/sci-invoke this a b c d e f g))
-            (invoke [this a b c d e f g h] (types/sci-invoke this a b c d e f g h))
-            (invoke [this a b c d e f g h i] (types/sci-invoke this a b c d e f g h i))
-            (invoke [this a b c d e f g h i j] (types/sci-invoke this a b c d e f g h i j))
-            (invoke [this a b c d e f g h i j k] (types/sci-invoke this a b c d e f g h i j k))
-            (invoke [this a b c d e f g h i j k l] (types/sci-invoke this a b c d e f g h i j k l))
-            (invoke [this a b c d e f g h i j k l m] (types/sci-invoke this a b c d e f g h i j k l m))
-            (invoke [this a b c d e f g h i j k l m n] (types/sci-invoke this a b c d e f g h i j k l m n))
-            (invoke [this a b c d e f g h i j k l m n o] (types/sci-invoke this a b c d e f g h i j k l m n o))
-            (invoke [this a b c d e f g h i j k l m n o p] (types/sci-invoke this a b c d e f g h i j k l m n o p))
-            (invoke [this a b c d e f g h i j k l m n o p q] (types/sci-invoke this a b c d e f g h i j k l m n o p q))
-            (invoke [this a b c d e f g h i j k l m n o p q r] (types/sci-invoke this a b c d e f g h i j k l m n o p q r))
-            (invoke [this a b c d e f g h i j k l m n o p q r s] (types/sci-invoke this a b c d e f g h i j k l m n o p q r s))
-            (invoke [this a b c d e f g h i j k l m n o p q r s t] (types/sci-invoke this a b c d e f g h i j k l m n o p q r s t))
-            (applyTo [this args] (types/sci-apply-to this args))]
+            (invoke [this] (types/type-call types/sci-invoke :clojure.lang/invoke type this))
+            (invoke [this a] (types/type-call types/sci-invoke :clojure.lang/invoke type this a))
+            (invoke [this a b] (types/type-call types/sci-invoke :clojure.lang/invoke type this a b))
+            (invoke [this a b c] (types/type-call types/sci-invoke :clojure.lang/invoke type this a b c))
+            (invoke [this a b c d] (types/type-call types/sci-invoke :clojure.lang/invoke type this a b c d))
+            (invoke [this a b c d e] (types/type-call types/sci-invoke :clojure.lang/invoke type this a b c d e))
+            (invoke [this a b c d e f] (types/type-call types/sci-invoke :clojure.lang/invoke type this a b c d e f))
+            (invoke [this a b c d e f g] (types/type-call types/sci-invoke :clojure.lang/invoke type this a b c d e f g))
+            (invoke [this a b c d e f g h] (types/type-call types/sci-invoke :clojure.lang/invoke type this a b c d e f g h))
+            (invoke [this a b c d e f g h i] (types/type-call types/sci-invoke :clojure.lang/invoke type this a b c d e f g h i))
+            (invoke [this a b c d e f g h i j] (types/type-call types/sci-invoke :clojure.lang/invoke type this a b c d e f g h i j))
+            (invoke [this a b c d e f g h i j k] (types/type-call types/sci-invoke :clojure.lang/invoke type this a b c d e f g h i j k))
+            (invoke [this a b c d e f g h i j k l] (types/type-call types/sci-invoke :clojure.lang/invoke type this a b c d e f g h i j k l))
+            (invoke [this a b c d e f g h i j k l m] (types/type-call types/sci-invoke :clojure.lang/invoke type this a b c d e f g h i j k l m))
+            (invoke [this a b c d e f g h i j k l m n] (types/type-call types/sci-invoke :clojure.lang/invoke type this a b c d e f g h i j k l m n))
+            (invoke [this a b c d e f g h i j k l m n o] (types/type-call types/sci-invoke :clojure.lang/invoke type this a b c d e f g h i j k l m n o))
+            (invoke [this a b c d e f g h i j k l m n o p] (types/type-call types/sci-invoke :clojure.lang/invoke type this a b c d e f g h i j k l m n o p))
+            (invoke [this a b c d e f g h i j k l m n o p q] (types/type-call types/sci-invoke :clojure.lang/invoke type this a b c d e f g h i j k l m n o p q))
+            (invoke [this a b c d e f g h i j k l m n o p q r] (types/type-call types/sci-invoke :clojure.lang/invoke type this a b c d e f g h i j k l m n o p q r))
+            (invoke [this a b c d e f g h i j k l m n o p q r s] (types/type-call types/sci-invoke :clojure.lang/invoke type this a b c d e f g h i j k l m n o p q r s))
+            (invoke [this a b c d e f g h i j k l m n o p q r s t] (types/type-call types/sci-invoke :clojure.lang/invoke type this a b c d e f g h i j k l m n o p q r s t))
+            (applyTo [this args] (types/type-call types/sci-apply-to :clojure.lang/applyTo type this args))]
       :cljs [IPrintWithWriter
              (-pr-writer [this w opts]
                          (types/sci-pr-writer this w opts))
              IFn
              (-invoke [this]
-                      (types/sci-invoke this))
+                      (do (world/assert-type-usable! type) (types/sci-invoke this)))
              (-invoke [this a]
-                      (types/sci-invoke this a))
+                      (do (world/assert-type-usable! type) (types/sci-invoke this a)))
              (-invoke [this a b]
-                      (types/sci-invoke this a b))
+                      (do (world/assert-type-usable! type) (types/sci-invoke this a b)))
              (-invoke [this a b c]
-                      (types/sci-invoke this a b c))
+                      (do (world/assert-type-usable! type) (types/sci-invoke this a b c)))
              (-invoke [this a b c d]
-                      (types/sci-invoke this a b c d))
+                      (do (world/assert-type-usable! type) (types/sci-invoke this a b c d)))
              (-invoke [this a b c d e]
-                      (types/sci-invoke this a b c d e))
+                      (do (world/assert-type-usable! type) (types/sci-invoke this a b c d e)))
              (-invoke [this a b c d e f]
-                      (types/sci-invoke this a b c d e f))
+                      (do (world/assert-type-usable! type) (types/sci-invoke this a b c d e f)))
              (-invoke [this a b c d e f g]
-                      (types/sci-invoke this a b c d e f g))
+                      (do (world/assert-type-usable! type) (types/sci-invoke this a b c d e f g)))
              (-invoke [this a b c d e f g h]
-                      (types/sci-invoke this a b c d e f g h))
+                      (do (world/assert-type-usable! type) (types/sci-invoke this a b c d e f g h)))
              (-invoke [this a b c d e f g h i]
-                      (types/sci-invoke this a b c d e f g h i))
+                      (do (world/assert-type-usable! type) (types/sci-invoke this a b c d e f g h i)))
              (-invoke [this a b c d e f g h i j]
-                      (types/sci-invoke this a b c d e f g h i j))
+                      (do (world/assert-type-usable! type) (types/sci-invoke this a b c d e f g h i j)))
              (-invoke [this a b c d e f g h i j k]
-                      (types/sci-invoke this a b c d e f g h i j k))
+                      (do (world/assert-type-usable! type) (types/sci-invoke this a b c d e f g h i j k)))
              (-invoke [this a b c d e f g h i j k l]
-                      (types/sci-invoke this a b c d e f g h i j k l))
+                      (do (world/assert-type-usable! type) (types/sci-invoke this a b c d e f g h i j k l)))
              (-invoke [this a b c d e f g h i j k l m]
-                      (types/sci-invoke this a b c d e f g h i j k l m))
+                      (do (world/assert-type-usable! type) (types/sci-invoke this a b c d e f g h i j k l m)))
              (-invoke [this a b c d e f g h i j k l m n]
-                      (types/sci-invoke this a b c d e f g h i j k l m n))
+                      (do (world/assert-type-usable! type) (types/sci-invoke this a b c d e f g h i j k l m n)))
              (-invoke [this a b c d e f g h i j k l m n o]
-                      (types/sci-invoke this a b c d e f g h i j k l m n o))
+                      (do (world/assert-type-usable! type) (types/sci-invoke this a b c d e f g h i j k l m n o)))
              (-invoke [this a b c d e f g h i j k l m n o p]
-                      (types/sci-invoke this a b c d e f g h i j k l m n o p))
+                      (do (world/assert-type-usable! type) (types/sci-invoke this a b c d e f g h i j k l m n o p)))
              (-invoke [this a b c d e f g h i j k l m n o p q]
-                      (types/sci-invoke this a b c d e f g h i j k l m n o p q))
+                      (do (world/assert-type-usable! type) (types/sci-invoke this a b c d e f g h i j k l m n o p q)))
              (-invoke [this a b c d e f g h i j k l m n o p q r]
-                      (types/sci-invoke this a b c d e f g h i j k l m n o p q r))
+                      (do (world/assert-type-usable! type) (types/sci-invoke this a b c d e f g h i j k l m n o p q r)))
              (-invoke [this a b c d e f g h i j k l m n o p q r s]
-                      (types/sci-invoke this a b c d e f g h i j k l m n o p q r s))
+                      (do (world/assert-type-usable! type) (types/sci-invoke this a b c d e f g h i j k l m n o p q r s)))
              (-invoke [this a b c d e f g h i j k l m n o p q r s t]
-                      (types/sci-invoke this a b c d e f g h i j k l m n o p q r s t))])
+                      (do (world/assert-type-usable! type) (types/sci-invoke this a b c d e f g h i j k l m n o p q r s t)))])
 
   types/IBox
   (getVal [_]
@@ -206,9 +253,11 @@
 #?(:cljs
    (defn fork-sci-type [^SciType this]
      (let [type (.-type this)
-           proto (if (instance? lang/Type type)
-                   (:sci.impl/js-prototype (types/getVal type))
-                   (js/Object.getPrototypeOf this))
+           ;; the child's own prototype of the type (its own slot only, never
+           ;; the home's); else keep the construction prototype
+           proto (or (when (instance? lang/Type type)
+                       (:sci.impl/js-prototype (world/own-realization type)))
+                     (js/Object.getPrototypeOf this))
            obj (js/Object.create proto)]
        (.call SciType obj
               (.-rec-name this) type (.-type-meta this)
@@ -236,6 +285,19 @@
        data)))
 
 #?(:cljs
+   (defn altered-type-data
+     "Interpreted `alter-meta!` of a type: `(apply f own args)`, keeping the
+  type's JS prototype (`:sci.impl/js-prototype` of `own`, this world's own
+  data). That prototype is the operand `fork-type-data` consumes inside a
+  fork's copy section, so interpreted metadata can neither replace nor
+  remove it."
+     [own f args]
+     (let [data (apply f own args)]
+       (if-some [proto (:sci.impl/js-prototype own)]
+         (assoc data :sci.impl/js-prototype proto)
+         (dissoc data :sci.impl/js-prototype)))))
+
+#?(:cljs
    (defn -install-field-accessors!
      "Installs a JS accessor on the type's prototype for each field, so
   host-style interop on instances resolves fields like compiled CLJS:
@@ -258,11 +320,18 @@
 
 #?(:cljs
    (defn ensure-js-prototype [t]
-     (let [data (types/getVal t)]
+     ;; the active world's own data: a world without it first gets a copy
+     ;; (its own prototype), so the home's prototype is never mutated
+     (let [data (world/-own-data! t fork-type-data)]
        (or (:sci.impl/js-prototype data)
            (let [proto (new-js-prototype)]
              (types/setVal t (assoc data :sci.impl/js-prototype proto))
              proto)))))
+
+#?(:cljs
+   (defn ^:private check-usable! [self]
+     (when (implements? types/SciTypeInstance self)
+       (world/assert-type-usable! (types/-get-type self)))))
 
 #?(:cljs
    (defn ^:private with-js-this
@@ -271,12 +340,28 @@
   null (`o.slot(null, k)` for ^not-native invokes)."
      [arity impl]
      (case arity
-       1 (fn [_] (this-as self (impl self)))
-       2 (fn [_ a] (this-as self (impl self a)))
-       3 (fn [_ a b] (this-as self (impl self a b)))
-       4 (fn [_ a b c] (this-as self (impl self a b c)))
-       5 (fn [_ a b c d] (this-as self (impl self a b c d)))
-       (fn [& args] (this-as self (apply impl self (rest args)))))))
+       ;; the type's home is checked first: a retired one refuses, as a JVM
+       ;; type-data read does
+       1 (fn [_] (this-as self (check-usable! self) (impl self)))
+       2 (fn [_ a] (this-as self (check-usable! self) (impl self a)))
+       3 (fn [_ a b] (this-as self (check-usable! self) (impl self a b)))
+       4 (fn [_ a b c] (this-as self (check-usable! self) (impl self a b c)))
+       5 (fn [_ a b c d] (this-as self (check-usable! self) (impl self a b c d)))
+       (fn [& args] (this-as self (check-usable! self) (apply impl self (rest args)))))))
+
+#?(:cljs
+   (defn ^:private pr-writer-with-fallback
+     "A native -pr-writer that prints the default form, without user code,
+  when the type's home is retired."
+     [impl]
+     (fn [_ w opts]
+       (this-as self
+         (if (implements? types/SciTypeInstance self)
+           ;; straight to the writer; a home already retired prints the fallback
+           (world/print-to (types/-get-type self) w
+                               (fn [sw] (impl self sw opts))
+                               #(retired-str self))
+           (impl self w opts))))))
 
 #?(:cljs
    (defn -install-native-protocol-on!
@@ -293,7 +378,9 @@
              (let [setter (or (get (:setters m) arity)
                               (throw (js/Error. (str "Invalid arity " arity " for method " msym
                                                      " of protocol " (:name proto-map)))))]
-               (setter obj (with-js-this arity impl))))))
+               (setter obj (if (and (= '-pr-writer msym) (= 3 arity))
+                             (pr-writer-with-fallback impl)
+                             (with-js-this arity impl)))))))
        nil)))
 
 #?(:cljs
@@ -303,24 +390,26 @@
      [t proto-map impls]
      (-install-native-protocol-on! (ensure-js-prototype t) proto-map impls)))
 
-(defn- mutable-type? [type]
-  (and (utils/sci-type? type)
-       (some (fn [field]
-               (let [m (meta field)]
-                 (or (:volatile-mutable m)
-                     (:unsynchronized-mutable m))))
-             (:sci.impl/fields (types/getVal type)))))
+(defn- mutable-fields? [data]
+  (some (fn [field]
+          (let [m (meta field)]
+            (or (:volatile-mutable m)
+                (:unsynchronized-mutable m)
+                ;; the CLJS spelling
+                (:mutable m))))
+        (:sci.impl/fields data)))
 
 (defn ->type-impl [rec-name type type-meta m]
-  (let [desc (when (and (world/current-world)
-                        (mutable-type? type))
+  ;; One snapshot of the effective definition (own, else home; never a
+  ;; declaration) decides managed field storage and the CLJS prototype.
+  (let [data (when (instance? #?(:cljd lang/Type :default sci.lang.Type) type)
+               (world/-data-for type))
+        desc (when (and (world/current-world) (mutable-fields? data))
                (world/register-managed! :deftype-fields [m] []))
         home (:home desc)
         registry (:registry desc)
         value-slot (some-> desc :slots first)
-        obj #?(:cljs (if-let [proto (when (instance? lang/Type type)
-                                      (:sci.impl/js-prototype
-                                       (types/getVal type)))]
+        obj #?(:cljs (if-let [proto (:sci.impl/js-prototype data)]
                        (let [obj (js/Object.create proto)]
                          (.call SciType obj rec-name type type-meta m
                                 home registry value-slot)
@@ -347,15 +436,27 @@
    (defmethod print-method SciType [v w]
      (-sci-print-method v w)))
 
+(defn declaration-type
+  "The Type an analysis of deftype*/defrecord allocates: its name, marked
+   declared inside a world (also in the host field, from which a primary's
+   first fork realizes its slots)."
+  [rec-type]
+  (lang/new-type (cond-> {:sci.impl/type-name rec-type}
+                   (world/current-world)
+                   (assoc :sci.impl/declared true))))
+
 (defn ^:private emit-deftype
   "Generate the common deftype boilerplate: declare, def type, defn factory, protocol-impls."
   [rec-type record-name factory-fn-sym fields factory-fn-body & [protocol-impls]]
   `(do
      (declare ~factory-fn-sym)
+     ;; the exact Type analysis created (record-name is that object) and
+     ;; its namespace, not a lookup by name in the caller's namespace
      (sci.impl.deftype/-create-type
       ~{:sci.impl/type-name (list 'quote rec-type)
         :sci.impl/constructor (list 'var factory-fn-sym)
-        :sci.impl/fields (list 'quote fields)})
+        :sci.impl/fields (list 'quote fields)}
+      ~record-name '~(utils/current-ns-name))
      ~factory-fn-body
      ~@protocol-impls
      ~record-name))
@@ -369,7 +470,8 @@
         :sci.impl/record true
         :sci.impl/constructor (list 'var constructor-fn-sym)
         :sci.impl.record/map-constructor (list 'var map-factory-sym)
-        :sci.impl/fields (list 'quote fields)})
+        :sci.impl/fields (list 'quote fields)}
+      ~record-name '~(utils/current-ns-name))
      ~@protocol-impls
      ~record-name))
 
@@ -425,7 +527,7 @@
                                                                                (fn [this v]
                                                                                  (types/-mutate this field v)))
                                                                              field-set)))
-                          `(~'clojure.core/defmethod ~(fq-meth-name method-name) ~rec-type ~@bodies))))
+                          `(~'clojure.core/defmethod ~(fq-meth-name method-name) ~record-name ~@bodies))))
                      impls)))
             protocol-impls)]
        (emit-deftype rec-type record-name factory-fn-sym fields
@@ -494,11 +596,13 @@
                                       :impl `(fn ~@bodies)}])))
                            impls)]
                  [`(sci.impl.deftype/-install-native-protocol!
-                    ~rec-type ~protocol-name ~method-impls)])
+                    ~record-name ~protocol-name ~method-impls)])
                (let [protocol-var (:var protocol)
                      _ (when protocol-var
-                         (vars/alter-var-root protocol-var update :satisfies
-                                              (fnil conj #{}) (str rec-type)))
+                         (vars/alter-var-root protocol-var
+                                              #(-> %
+                                                   (update :satisfies (fnil conj #{}) (str rec-type))
+                                                   (update :implementers (fnil conj #{}) (str rec-type)))))
                      protocol-ns (:ns protocol)
                      pns (cond protocol-ns (str (types/getName protocol-ns))
                                (= #?(:clj Object :cljs ::object) protocol) "sci.impl.records"
@@ -509,7 +613,7 @@
                  (map (fn [[method-name bodies]]
                         (let [bodies (map rest bodies)
                               bodies (transform-bodies bodies)]
-                          `(~'clojure.core/defmethod ~(fq-meth-name method-name) ~rec-type ~@bodies)))
+                          `(~'clojure.core/defmethod ~(fq-meth-name method-name) ~record-name ~@bodies)))
                       impls)))))
          protocol-impls)]
     (emit-record-type rec-type record-name constructor-fn-sym map-factory-sym
@@ -539,22 +643,34 @@
                 (recur (next ifaces) (next counts) (+ offset cnt)
                        (conj result (into [(first ifaces)] impls))))
               result)))
+        protocol-impls (merge-shared-methods ctx protocol-impls)
         field-set (set fields)
         ;; The Type object is created here, at analysis time, so that method
         ;; bodies and factories referencing the type (e.g. (instance? Foo x))
         ;; resolve to the same object instances carry. -create-type adopts it
         ;; at eval time, adding the constructor var and (on CLJS) the JS
         ;; prototype.
-        _ (swap! (:env ctx) update-in
-                 [:namespaces (symbol (namespace tagged-name)) :types]
-                 assoc record-name (lang/->Type {:sci.impl/type-name rec-type}))
+        _ (utils/check-namespace-writable! ctx @(:env ctx) (symbol (namespace tagged-name)))
+        ;; The Type this analysis carries through its whole expansion
+        ;; (declaration, -create-type, factories, method installs): never
+        ;; resolved by name again (a macro expansion stays data: allocated here).
+        t (declaration-type rec-type)
+        _ (do
+            ;; Analysis only declares the type (slot first: the mapping
+            ;; makes it reachable, also to a fork). -create-type defines it
+            ;; in the evaluating world, which becomes its home.
+            (world/declare-type! t (types/getVal t)
+                                 #?(:cljs fork-type-data :default nil))
+            (swap! (:env ctx) update-in
+                   [:namespaces (symbol (namespace tagged-name)) :types]
+                   assoc record-name t))
         result
         (if record?
           ;; Record-specific: only type creation + protocol impls
           ;; (factory fns are in the macro expansion)
           (let [constructor-fn-sym (symbol (str "__" factory-fn-str "__ctor__"))
                 map-factory-sym (symbol (str "map->" record-name))]
-            (analyze-defrecord* ctx form rec-type record-name
+            (analyze-defrecord* ctx form rec-type t
                                 constructor-fn-sym map-factory-sym
                                 field-set protocol-impls))
           ;; Standard deftype code generation
@@ -583,8 +699,10 @@
                                    resolved-impls)
                    _ (doseq [protocol protocols]
                        (when-let [protocol-var (:var protocol)]
-                         (vars/alter-var-root protocol-var update :satisfies
-                                              (fnil conj #{}) (symbol (str rec-type)))))
+                         (vars/alter-var-root protocol-var
+                                              #(-> %
+                                                   (update :satisfies (fnil conj #{}) (str rec-type))
+                                                   (update :implementers (fnil conj #{}) (str rec-type))))))
                    deftype-fn-result (when (and (seq interfaces) deftype-fn)
                                       (deftype-fn {:interfaces interfaces}))
                    constructor-sym (:constructor-fn deftype-fn-result)
@@ -610,7 +728,7 @@
                        protocols-form (if (seq protocols)
                                        `#{~@(map (fn [p] (list 'deref (:var p))) protocols)}
                                        `#{})]
-                   (emit-deftype rec-type record-name factory-fn-sym fields
+                   (emit-deftype rec-type t factory-fn-sym fields
                                  `(defn ~(with-meta factory-fn-sym
                                            {:doc (str "Positional factory function for class " rec-type ".")
                                             :arglists (list fields)})
@@ -618,7 +736,7 @@
                                     (~constructor-sym {:methods (hash-map ~@method-entries)
                                                        :fields (hash-map ~@field-entries)
                                                        :protocols ~protocols-form}))))
-                 (standard-scitype-path ctx form rec-type record-name factory-fn-sym
+                 (standard-scitype-path ctx form rec-type t factory-fn-sym
                                         fields field-set protocol-impls error-hint)))
              :default
              (let [transform-bodies
@@ -677,11 +795,11 @@
                                       impls)]
                             [(@utils/analyze analyze-ctx
                               `(sci.impl.deftype/-install-native-protocol!
-                                ~rec-type ~protocol-name ~method-impls))])
+                                ~t ~protocol-name ~method-impls))])
                           (let [protocol-var (:var protocol)
                                 _ (when protocol-var
                                     (vars/alter-var-root protocol-var update :satisfies
-                                                         (fnil conj #{}) (symbol (str rec-type))))
+                                                         (fnil conj #{}) (str rec-type)))
                                 protocol-ns (:ns protocol)
                                 pns (cond protocol-ns (str (types/getName protocol-ns))
                                           (= ::object protocol) "sci.impl.deftype")
@@ -692,14 +810,14 @@
                                    (let [bodies (map rest bodies)
                                          bodies (transform-bodies bodies)]
                                      (@utils/analyze analyze-ctx
-                                      `(~'clojure.core/defmethod ~(fq-meth-name method-name) ~rec-type ~@bodies))))
+                                      `(~'clojure.core/defmethod ~(fq-meth-name method-name) ~t ~@bodies))))
                                  impls)))))
                     protocol-impls)]
-               (emit-deftype rec-type record-name factory-fn-sym fields
+               (emit-deftype rec-type t factory-fn-sym fields
                             `(defn ~(with-meta factory-fn-sym
                                       {:doc (str "Positional factory function for class " rec-type ".")})
                                ~fields
-                               (sci.impl.deftype/->type-impl '~rec-type ~record-name ~record-name (zipmap ~(list 'quote fields) ~fields)))
+                               (sci.impl.deftype/->type-impl '~rec-type ~t ~t (zipmap ~(list 'quote fields) ~fields)))
                             protocol-impls))))]
     (if top-level?
       (types/->EvalForm result)

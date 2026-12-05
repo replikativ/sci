@@ -8,18 +8,18 @@
         :url "https://github.com/replikativ/sci"
         :connection "scm:git:https://github.com/replikativ/sci.git"
         :developerConnection "scm:git:ssh://git@github.com/replikativ/sci.git"
-        :tag "replikativ-v0.15.59.2"}
+        :tag "replikativ-v0.15.60.2"}
   :license {:name "Eclipse Public License 1.0"
             :url "http://opensource.org/licenses/eclipse-1.0.php"}
   :source-paths ["src"]
-  :dependencies [[org.clojure/clojure "1.10.3"]
+  :dependencies [[org.clojure/clojure "1.11.1"]
                  [borkdude/edamame "1.6.44"]
                  [org.babashka/sci.impl.types "0.0.3"]
                  [borkdude/graal.locking "0.0.2"]]
   :plugins [[lein-codox "0.10.7"]]
-  :profiles {:clojure-1.10.3 {:depdencies [[org.clojure/clojure "1.10.3"]]}
-             :clojure-1.11.1 {:dependencies [[org.clojure/clojure "1.11.1"]]}
-             :native-image {:dependencies [[org.clojure/clojure "1.10.3"]]}
+  :profiles {:clojure-1.11.1 {:dependencies [[org.clojure/clojure "1.11.1"]]}
+             :clojure-1.12.6 {:dependencies [[org.clojure/clojure "1.12.6"]]}
+             :native-image {:dependencies [[org.clojure/clojure "1.11.1"]]}
              :dev {:source-paths ["dev"]
                    :dependencies [[thheller/shadow-cljs "2.8.64"]]}
              :test {:resource-paths ["test-resources"]
@@ -35,7 +35,6 @@
              :libsci {:dependencies [[cheshire "5.10.0"]]
                       :source-paths ["src" "libsci/src"]
                       :aot [sci.impl.libsci]}}
-  ;; for testing only
   :deploy-repositories [["clojars" {:url "https://repo.clojars.org"
                                     :username :env/clojars_username
                                     :password :env/clojars_password

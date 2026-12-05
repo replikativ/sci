@@ -12,26 +12,377 @@ SCI is used in [babashka](https://github.com/babashka/babashka),
 
 ## Unreleased
 
-## 0.15.59-replikativ.2
+## 0.15.60-replikativ.2
 
-- The forkable-worlds distribution rebased onto upstream SCI 0.15.59
-- A static method used as a value (`(let [f Integer/toHexString] ...)`) obeys
-  `:static-methods` config, like a direct call: denied when unlisted on a
-  closed class, overridden when an override is configured
-  ([babashka/sci#1118](https://github.com/babashka/sci/pull/1118))
+- **Security / sandbox fix: copy-time fork policy no longer depends on
+  mutable metadata.** A Var's copy-time fork fn runs inside a fork's copy
+  section, under the source world's publish and slot write locks. It was
+  read from the Var's `:sci.impl/fork-fn` metadata, which interpreted code
+  could set with `def`, `defonce`, `intern` (a `with-meta` / `vary-meta`
+  symbol), or `reset-meta!` / `alter-meta!` followed by a root bind, unbind
+  or watch registration, including by upgrading an existing descriptor.
+  Agent code could thereby run arbitrary code under the copy locks during
+  every fork and change what a fork's child received. A Var's copier now
+  comes only from SCI's own registrations (`*loaded-libs*`, CLJS type data,
+  ClojureDart method tables) and from the host's new `:fork-fns` option.
+  The `:sci.impl/fork-fn` metadata key is ignored, with no compatibility
+  path: whoever installs a namespace does not prove who wrote its Vars'
+  metadata.
+- **Security / sandbox fix: `:sci/built-in` has trusted provenance.** It is
+  a flag of the Var or namespace object. Write protection, a Var's home,
+  whether a fork processes a Var's value, and `:allow` (which implicitly
+  permits non-built-in Vars) read the flag, never the stored metadata;
+  metadata reads report it in every world.
+  - Host constructors set it from their construction metadata:
+    `new-var`, `new-dynamic-var`, `new-macro-var`, `create-ns`, and SCI's
+    own tables. (`copy-var` / `copy-var*` produce non-built-in Vars, as
+    before.)
+  - Host code may set or clear it afterwards: `sci/alter-var-meta!`,
+    `sci/reset-var-meta!`, and on the JVM `alter-meta!` / `reset-meta!`
+    called with no SCI context bound (CLJS's `alter-meta!` writes the
+    object field directly and does not change the flag). Clearing a
+    built-in Var still requires the write check, as before. An `:unrestricted` evaluation may set it (e.g. to make
+    Vars loaded from source read-only) but not clear it: the flag is shared
+    by every context holding the object, so one unrestricted context must
+    not unprotect a shared Var for the others. A fork whose stored metadata
+    predates the flag keeps it.
+  - On the JVM, interpreted metadata can neither set nor clear it, through
+    `def`, `defonce`, `intern`, `ns`, `alter-meta!` or `reset-meta!` (its
+    `:sci/built-in` is replaced by the flag's value). A host function that
+    interpreted code calls runs with that code's context and is treated the
+    same; interpreted code the host runs with no context bound (e.g. a host
+    callback) counts as host code, which can set but, through the write
+    check, not clear the flag.
+- **Security / sandbox fix: interop cannot reach SCI's internal members.**
+  `sci.lang.Var` and `sci.lang.Type` are in the default `:classes`, and
+  their public Java methods include unchecked engine mutators (the
+  built-in flag, a primary world's root and metadata mirror, a Var's or
+  Type's home, Type data, thread-bound state); their constructors take that
+  state. A restricted context could, e.g., clear a core Var's flag by
+  interop and rebind it for every context (also in 0.15.60-replikativ.1,
+  through the mirror methods). Reflective interop now treats `sci.lang.Var`,
+  `Namespace`, `Type` and the interfaces of SCI's internal protocols as
+  closed, also through type hints and `Class/.method` / `Class/new` values.
+  On these classes an instance call may only resolve to:
+  - `java.lang.Object`'s methods (`toString`, `hashCode`, `equals`,
+    `getClass`);
+  - the public Clojure read/call interfaces `clojure.lang.IDeref` (`deref`),
+    `IFn` (`invoke`, `applyTo`, `call`, `run`) and `IMeta` (`meta`), which
+    take the same checked, world-relative paths as a deref, call or `meta`
+    (no bypass of `:allow` / `:deny`: interop needs the Var first);
+  - read-only accessors: `getName`, and a Var's `hasRoot`, `getRawRoot`,
+    `toSymbol` and its immutable fields `sym` and `ns` (a namespace, whose
+    interop stays closed).
 
-## 0.15.59-replikativ.1
+  Everything else is refused: `IReference` (`alterMeta`, `resetMeta`),
+  `bindRoot`, `setVal`, `unbind`, the internal protocols, constructors,
+  other fields and static members. `instance?`, type hints and host
+  `:classes` override fns keep working. On CLJS (where `sci.lang.Var` was
+  never in the default `:classes`), member access, method calls, `set!` and
+  construction on a SCI Var, namespace or Type (or their constructors) are
+  refused, except `toString`.
+- CLJS: interpreted `alter-meta!` of a type, and a direct
+  `sci.impl.deftype/-create-type` call, can no longer replace the type's JS
+  prototype, the operand of the fixed type-data copier.
+- The copy-section participants and their rule (no user code, waits only
+  on leaf locks) are documented in `sci.impl.world`. The locks are blocking
+  and non-fair: waiting under them is acyclic but has no time bound.
+- New `:fork-fns` option of `init` and `merge-opts`: a map from SCI Var to
+  a one-argument copy-time fork fn, run on the Var's value while a fork
+  copies the source (instead of `Forkable` / `:fork-fn` processing after
+  the copy). It is trusted host code: it must not block, take a lock or run
+  interpreted code. It is lineage policy (every fork and sibling of the
+  context), installed when the host calls `init` / `merge-opts`: installing
+  the same fn again is a no-op, a different one is refused, and nothing an
+  evaluation does installs or changes one. A `:standard` context ignores it.
+- Migration: an embedder that marked host Vars with
+  `(alter-meta! v assoc :sci.impl/fork-fn f)` passes them as
+  `:fork-fns {v f}` to the `init` or `merge-opts` call that installs them.
+  For example, Vars whose values must stay shared by every fork (because
+  host functions rebind those same Var handles dynamically):
 
-- Adds forkable interpreter worlds with explicit host-resource fork policies
-- Adds continuation-context retargeting for forked execution
-- Compatibility distribution of upstream SCI 0.15.59; published under
-  `org.replikativ/sci` while the changes are proposed upstream
+  ```clojure
+  (sci/merge-opts ctx {:namespaces {'clojure.test test-namespace}
+                       :fork-fns {test-out identity, report identity}})
+  ```
+
+  Without the migration those Vars' values get the default fork processing,
+  which refuses unmanaged mutable host values: the fork fails rather than
+  running the old copier. `sci/intern` follows the evaluation rule for
+  `:sci/built-in` (use `new-var` for host built-in Vars). A `sci.lang.Var` /
+  `sci.lang.Namespace` built with its positional constructor (host code)
+  takes one more argument, the built-in flag; use `sci/new-var` and
+  `sci/create-ns`. Interpreted interop on SCI Vars, namespaces and Types
+  outside the allowed read/call set above is refused.
+- Known issues: on CLJS, `aset` and `aget` are default SCI core functions,
+  so interpreted code can read and write SCI's internal object fields
+  (e.g. a Var's metadata or built-in flag) by property name in any default
+  context, as in earlier releases; `goog.object` and `js/Object` functions
+  can too where the embedder allows them. The `:sci/built-in` and interop
+  guarantees above are therefore JVM guarantees. ClojureDart was not built
+  or tested for this release.
+
+## 0.15.60-replikativ.1
+
+- Merge upstream SCI 0.15.60 and master through `be4048ec` (the `Env`
+  record, #1144); see the 0.15.60 section below for upstream's changes. All
+  of them apply to forkable worlds too:
+  - Built-in interface methods of a deftype/defrecord (`IDeref`, `IFn`,
+    `Object`, `Inst`, ...) are stored in its `Type` metadata, which is
+    world-local type data, so a fork's methods diverge from its parent's
+    (previously they shared the process-global host multimethod table).
+    As for a Var, a call on an instance uses the type's definition in the
+    world it runs in, if that world has one; otherwise (a parent or sibling
+    of the defining world, a host call) the definition of the type's home,
+    the world that evaluated the `deftype`/`defrecord` (also one analysed in
+    a parent inside a fn and evaluated in a child; analysis only declares a
+    type). A change from a world without the definition (`defmethod`,
+    `alter-meta!`, CLJS `extend-type`) copies it first and never changes
+    another world's type (on CLJS: its JS prototype). Once the home is
+    retired, user methods (`deref`, invoke, a deftype's
+    `toString`/`hashCode`/`equals`, `inst-ms`, a CLJS `IPrintWithWriter`)
+    are refused with the retired error, also for a key in a host
+    collection; printing (also `sci.pprint`) falls back to the default form
+    (`#object[user.D 0x… "retired SCI world"]`, `#user.R{…}`) without
+    calling user code, also when the home is retired while printing; record
+    `hash`/`=` stay field-based. An instance does not retain the world that
+    constructed it. A `deftype` defines exactly the type its analysis
+    created (also when delayed inside a fn, called from another namespace,
+    or when the name is redefined meanwhile), in its own namespace; only
+    that definition elects the home, atomically. Registering an existing
+    type (`init`/`merge-opts` `:namespaces`) never defines it in a world
+    nor changes its home. A world's own definition counts also before a
+    home is elected. User printers write straight to their destination, as
+    upstream; the fallback form applies when the home is already retired
+    (a built-in `#object` form falls back on any retirement met while it is
+    built), and only on the engine's own retirement refusal.
+  - The `:unrestricted` requirement for built-in multimethods and the
+    `:deny` checks on namespace introspection (`ns-publics`, `ns-interns`,
+    `ns-refers`, `ns-map`, `find-var`, `intern`, `alias`, `require :as`,
+    `refer :rename`) hold in forked worlds and on read-only host namespaces.
+  - The faster closure copies, multi-arity dispatch, inlined evaluation and
+    `try` extent keep the forkable function paths: an interpreted function
+    still selects the active world's slots.
+  - The context's `:env` holds an `Env` record on the JVM; a fork's
+    namespace snapshot keeps that record.
+
+### Known issues
+
+- A forkable primary that received another context's SCI type through
+  `:namespaces` and changes it (`defmethod print-method`, `alter-meta!`)
+  also changes it for the defining context (the type's host field is shared;
+  as in 0.15.59-replikativ.9).
+- A saved positional factory (`->R`) or a fn using `(R. x)` constructs the
+  current definition of `R` after `R` is redefined, while a saved `map->R`
+  keeps the old one; the generated `import` of a `deftype` resolves the name
+  when it runs (as upstream SCI).
+- A user printer (`print-method`, pprint dispatch, CLJS `IPrintWithWriter`)
+  that meets a retired world after it started writing propagates the
+  refusal and may leave partial output (as before); `print-dup` of SCI type
+  instances is not readable back (as upstream).
+- On ClojureScript an interpreted fn compiled by the JIT and called from the
+  host does not enter its world: it reads a world-local Var's host root and is
+  not refused after its world is retired (see `doc/fork-state-audit.md`).
+
+## 0.15.60
+
+### Highlights
+
+- [Sandboxing](https://github.com/babashka/sci/blob/master/CHANGELOG.md#sandboxing): `:deny` also applies to namespace introspection and aliasing. Document [why sandboxing on a JavaScript host is unsafe](https://github.com/babashka/sci#sandboxing-on-a-javascript-host-is-unsafe). See the [blog post](https://blog.michielborkent.nl/sci-sandboxing-js-host-unsafe.html)
+- [Performance](https://github.com/babashka/sci/blob/master/CHANGELOG.md#performance): speed up evaluation (up to 25% on the JVM), `binding`, `try`, closures and fn calls, 0.6 MB off a babashka binary
+- [Clojure 1.13](https://github.com/babashka/sci/blob/master/CHANGELOG.md#clojure-113): map destructuring with `:req!`, `:excess` and `:missing`, and the `selector` macro
+- [Breaking](https://github.com/babashka/sci/blob/master/CHANGELOG.md#breaking): minimum Clojure version is `1.11.1`
+- [Enhancements / fixes](https://github.com/babashka/sci/blob/master/CHANGELOG.md#enhancements--fixes) to protocols, macros, namespaces and the reader
+
+### Breaking
+
+- Minimum Clojure version is `1.11.1`
+- `extend-type`, `extend-protocol` and `extend` on `clojure.lang/IDeref`, `IAtom`, `IAtom2` and `IFn` throw `is not a protocol` on the JVM
+
+### Sandboxing
+
+- [#1134](https://github.com/babashka/sci/pull/1134): `:deny` also applies to `ns-publics`, `ns-interns`, `ns-refers`, `ns-map`, `find-var`, `intern`, `alias`, `require :as` and `refer :rename`
+- Document [why sandboxing on a JavaScript host is unsafe](README.md#sandboxing-on-a-javascript-host-is-unsafe)
+- Without `:unrestricted`, adding a method to a built-in multimethod such as `clojure.lang/deref` or `inst-ms*` throws unless the dispatch value is a type, and `methods`, `prefers`, `prefer-method` and `remove-all-methods` on them throw
+- A static method used as a value (`(let [f Integer/toHexString] ...)`) obeys `:static-methods` config, like a direct call: denied when unlisted on a closed class, overridden when an override is configured
+
+### Performance
+
+- Speed up evaluation (up to 25% on the JVM) and emit less code per node (0.6 MB off a babashka binary)
+- Speed up calls to multi-arity fns (about 20% in a native image)
+- Speed up calls to interpreted fns (about 8% in a native image)
+- Speed up calls to a named `fn` that does not refer to its own name
+- Speed up `let`, calls of local fns and creation of closures (about 4% on malli validators in native bb)
+- Speed up closures that capture locals (up to 21% on the JVM, 24% on malli validators in native bb)
+- Speed up `binding` (about 4x on the JVM, 2x in native bb) and `try` without a catch (about 4x)
+- Speed up `try` with `catch` (about 4x in a native image)
+- Speed up `try` with `finally` if `:interrupt-fn` is set (about 15% in a native image)
+- Speed up analysis of `fn` params (up to 27% on the JVM)
+- Speed up analysis of closures (about 7% on the JVM)
+- Speed up analysis of `do` bodies (about 4% on the JVM)
+- Allocate up to 15% less when analyzing symbols on the JVM
+- `ns-map` is 6x faster and `ns-refers` 60x
+
+### Clojure 1.13
+
+- Clojure 1.13 map destructuring as of clojure/clojure 33fb064d (1.13.0-alpha11): `:req!`, `:excess` and `:missing` directives, `:defaults` removed. Adds the `selector` macro to `clojure.core`.
+- A qualified key in `:ns/keys` keeps its own namespace: `{:foo/keys [bar/x]}` looks up `:bar/x`, not `:foo/x`
+- `:ns/keys` qualifies unqualified keywords after `&`: `{:foo/keys! [a & :b]}` selects `:foo/b`
+- `merge` returns the other argument unchanged if one argument is nil (Clojure 1.13)
+
+### Enhancements / fixes
+
+- Fix [#1135](https://github.com/babashka/sci/issues/1135): `ns-unmap` of a default `clojure.core` refer stops it from resolving
+- Fix [#1136](https://github.com/babashka/sci/issues/1136): `ns-refers` and `ns-map` leave out vars excluded by `:refer-clojure`
+- Fix `instance?` on a protocol returning `true` for a type the protocol is extended to, such as `nil` or `Object`, on the JVM
+- `instance?` on a marker protocol implemented in a `deftype` body returns `true`, on the JVM
+- `satisfies?` on a marker protocol implemented in a `deftype` body returns `true`
+- `extends?` returns false for a type that does not implement the protocol
+- `extend-type` of a record to `Inst` no longer makes a record with the same name in another context satisfy `Inst`
+- `deftype`, `defrecord` and `reify` accept `clojure.lang.IBlockingDeref`
+- `deftype` and `defrecord` methods for built-in interfaces such as `IDeref`, `IFn` and `Object` no longer stay in memory after their context is gone
+- An excluded or unmapped `clojure.core` macro such as `fn` throws `Unable to resolve symbol` instead of `No matching clause`
+- A macro var in call position expands, in analysis, `macroexpand-1` and `macroexpand`: `(eval (list #'when true 1))`
+- Fix stack overflow in `clojure.walk/macroexpand-all` on a `reify` form
+- `for`, `if-let`, `when-let`, `if-some`, `when-some`, `when-first` and `condp` name their internal locals with `__`, like Clojure's auto-gensyms
+- `ns-aliases` keeps the alias of a removed namespace
+- A var created by `intern` has the unqualified symbol, as in Clojure
+- `import` is a macro that expands to `(do (clojure.core/import* "pkg.Class") ...)`
+- Copy `:added` and `:deprecated` into the metadata of built-in vars
+- `clojure.repl/print-doc` is a private var, so `ns-interns` of `clojure.repl` returns only vars
+- `clojure.repl/doc` on `&`, `catch` and `finally` prints the docs of `fn` and `try`
+- `read` at the end of a `LineNumberingPushbackReader` reads the underlying stream once
+- Fix the location of a top-level symbol followed by a newline or the end of input when reading from a `LineNumberingPushbackReader`
+
+## 0.15.59-replikativ.9
+
+- Read-only host namespaces (off by default): a namespace whose object
+  carries `:sci/built-in` metadata, e.g. `(sci/create-ns 'lib {:sci/built-in
+  true})` as the `:obj` of its `:namespaces` or `add-namespace!` map, refuses
+  new names from `def`/`declare`/`intern`, `deftype`/`defrecord`, and refuses
+  `ns-unmap`, `remove-ns` and `require` with `:reload`/`:reload-all`.
+  Unrestricted contexts and the host (`add-namespace!`) may still extend it.
+
+- Forks and retirement never wait for an evaluation. Evaluation takes no
+  world lock; a fork excludes only slot writers for the length of its copy
+  (primary realization, cells, lazy caches and the namespace environment,
+  which is now copied at the same cut) and may be called from inside an
+  evaluation of the same interpreter. A fork is a cut between individual
+  publications (a def, namespace, type or method is never torn); delays and
+  lazy sequences being realized fork as pending; a Future held in the world that is still running at the cut forks as a
+  completed future whose deref throws ex-data `{:type :sci/forked-future}`
+  (`realized?`/`future-done?` true, `future-cancelled?` false); one completed
+  before the cut forks as its value or failure. Only trusted futures
+  (exactly `FutureTask` or `CompletableFuture`, or a `clojure.core/future` whose delegate is one of those) are asked
+  whether they are done; any other Future forks as forked. Host futures are
+  not part of the consistent cut: each is classified when the copy reads it.
+  The parent's task is never waited for, re-run or changed.
+- `retire!` closes a world at once: new evaluations and forks are refused,
+  running evaluations (also the caller's own) finish against it. A per-world
+  in-flight count clears the retired world's cells and caches when the last
+  evaluation leaves (at once if none is running); the small closed world
+  stays for Vars whose home it is, so their access is refused, never answered
+  from a fallback (also when read through a related world that never had
+  the Var's value). A Var interned, or a volatile created, in a forked world
+  keeps its value only in that world's slots (a host deref of such a
+  volatile outside any world reads nil).
+- No user code runs under a world lock: `alter-meta!`, `alter-var-root`,
+  validators and swap functions run before the slot commit (q7).
+  Watches and a validator on the context's `:env` atom never run inside a
+  publication either.
+- A still-mutable primary's volatile writes are slot sections, so the first
+  fork's realization reads a consistent set of roots.
+- Retirement waits for a fork copy in progress before releasing caches.
+- Concurrent definitions of one Var never mix one's value with the other's
+  metadata.
+- SCI-owned fork state (loaded libs, type data) is snapshotted with the cut.
+- Slots are written before a namespace mapping publishes their handle
+  (`deftype` at analysis, `intern` of a new Var, `create-ns`,
+  `add-namespace!`), and `def` analysis no longer overwrites a concurrent
+  publication to the same namespace.
+
+## 0.15.59-replikativ.8
+
+- Reduce managed sequences in validated segments while preserving selected-world
+  projections, cancellation checkpoints, and early termination.
+- Avoid repeated negative JVM protocol hierarchy scans on ordinary sequence
+  tails, retaining live external extensions and explicit adapter behavior.
+- Hold the source world's read extent through direct host reducing callbacks.
+
+## 0.15.59-replikativ.7
+
+- Keep native namespace Var imports independent of the first interpreter's
+  lifetime, including alias-first registration. Retiring an interpreter no
+  longer prevents a new unrelated interpreter from initializing.
+- Add `sci.core/fork-recovery?` so embedding construction owners can identify
+  unpublished fork cleanup receipts through the public API.
+
+## 0.15.59-replikativ.6
+
+- Make lazy sequence realization and core lazy producers fork-local without
+  forcing pending values during forks.
+- Add explicit interpreter-world retirement (`sci.core/retire!`) and failed-fork
+  cleanup recovery (`sci.core/recover-fork!`). Embedders must retire owned
+  interpreters after their actual work has finished; see `doc/managed-laziness.md`.
+- Preserve native lazy failure behavior across Clojure versions and adapt trusted
+  native macro syntax for forkable interpreters.
+
+## 0.15.59-replikativ.5
+
+- A static method used as a value obeys `:static-methods` config like a
+  direct call: unlisted methods on closed classes are denied
+  ([babashka/sci#1118](https://github.com/babashka/sci/pull/1118)).
+
+## 0.15.59-replikativ.4
+
+The `.3` tag passed its test jobs but did not publish to Clojars because its
+deployment metadata named the wrong credential variables.  This release
+corrects that metadata and contains the same interpreter changes.
+
+- Preserve `:allow` and `:deny` when `merge-opts` receives no replacement
+  permission lists ([babashka/sci#1119](https://github.com/babashka/sci/pull/1119)).
+- Keep closure creation and `binding-conveyor-fn` on direct paths in the
+  default `:standard` runtime.  Forkable mode retains function provenance for
+  host callbacks, with fewer duplicate registrations on the JVM.
+- Incorporate upstream SCI changes through `bdc4203c` after 0.15.59.
+
+- Speed up `try` with `finally` if `:interrupt-fn` is set (about 15% in a native image)
+- Copy `:added` and `:deprecated` into the metadata of built-in vars
+- `clojure.repl/print-doc` is a private var, so `ns-interns` of `clojure.repl` returns only vars
+- `read` at the end of a `LineNumberingPushbackReader` reads the underlying stream once
+- `clojure.repl/doc` on `&`, `catch` and `finally` prints the docs of `fn` and `try`
+- Speed up `binding` (about 4x on the JVM, 2x in native bb) and `try` without a catch (about 4x)
+- Clojure 1.13 map destructuring as of clojure/clojure 98d735fa: `:excess` and `:missing` directives, `:defaults` removed. Adds the `selector` macro to `clojure.core`.
+- Minimum Clojure version is `1.11.1`
+- `merge` returns the other argument unchanged if one argument is nil (Clojure 1.13)
+- A macro var in call position expands, in analysis, `macroexpand-1` and `macroexpand`: `(eval (list #'when true 1))`
+- Fix stack overflow in `clojure.walk/macroexpand-all` on a `reify` form
+- `for`, `if-let`, `when-let`, `if-some`, `when-some`, `when-first` and `condp` name their internal locals with `__`, like Clojure's auto-gensyms
+- `ns-aliases` keeps the alias of a removed namespace
+- A var created by `intern` has the unqualified symbol, as in Clojure
+- `ns-map` is 6x faster and `ns-refers` 60x
+- `import` is a macro that expands to `(do (clojure.core/import* "pkg.Class") ...)`
+- Fix the location of a top-level symbol followed by a newline or the end of input when reading from a `LineNumberingPushbackReader`
+- Fix `instance?` on a protocol returning `true` for a type the protocol is extended to, such as `nil` or `Object`, on the JVM
+- `instance?` on a marker protocol implemented in a `deftype` body returns `true`, on the JVM
+- `satisfies?` on a marker protocol implemented in a `deftype` body returns `true`
 - Add forkable interpreter worlds for Vars, namespaces, dynamic bindings, SCI
   mutable values, and application-defined host resources.
 - Add explicit continuation-context capture and retargeting so an embedding can
   resume a suspended computation independently in related forked worlds.
 - Add `with-detached-context` for recursively constructing an independent SCI
   interpreter without inheriting the caller's execution-local world.
+
+## 0.15.59-replikativ.2
+
+- Rebase the forkable-worlds distribution onto upstream SCI 0.15.59.
+- Honour `:static-methods` config for static methods used as values
+  ([babashka/sci#1118](https://github.com/babashka/sci/pull/1118)).
+
+## 0.15.59-replikativ.1
+
+- Introduce forkable interpreter worlds and continuation-context retargeting
+  under `org.replikativ/sci`.
 
 ## 0.15.59
 

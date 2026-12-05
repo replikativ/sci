@@ -7,36 +7,91 @@
 
 #?(:cljd nil :clj (set! *warn-on-reflection* true))
 
+(defprotocol IWorldMirror
+  "Raw writes of the host object a primary world reads directly. Only called
+   inside a world slot section (`sci.impl.world/mirror!`): no user code, no
+   locks."
+  (-mirror-root! [this v])
+  (-mirror-meta! [this m]))
+
+(defn- primary-mirror-root [x]
+  (when (world/primary-world?) #(-mirror-root! x %)))
+
+(defn- primary-mirror-meta [x]
+  (when (world/primary-world?) #(-mirror-meta! x %)))
+
 ;; marker interface for vars, clj only for now
 #?(:cljd nil :clj (definterface ^{:doc "Marker interface for SCI vars."} IVar))
 
 (deftype ^{:doc "Representation of a SCI custom type, created e.g. with `(defrecord Foo [])`. The fields of this type are implementation detail and should not be accessed directly."}
-    Type [#?(:cljd ^:mutable data :clj ^:volatile-mutable data :cljs ^:volatile-mutable data)]
+    Type [#?(:cljd ^:mutable data :clj ^:volatile-mutable data :cljs ^:volatile-mutable data)
+          ;; an atom of the home, the world that defined the type: [its
+          ;; context, its ReadWorld], true when defined in unrelated
+          ;; lineages, nil if never defined in a world
+          home]
+  world/IWorldTracked
+  (-world-tracked? [_] (some? @home))
+  (-world-home-ctx [_] (let [h @home] (when (vector? h) (nth h 0))))
+  (-mark-world-tracked! [_ home-ctx]
+    ;; Elected by CAS: the first definer wins; a definition in an unrelated
+    ;; lineage leaves no unambiguous home (reads fall back to the host field).
+    (loop []
+      (let [current @home]
+        (cond
+          (nil? current)
+          (when-not (compare-and-set! home nil
+                                      (if home-ctx
+                                        [home-ctx (:sci.impl/read-world home-ctx)]
+                                        true))
+            (recur))
+          (and (vector? current) home-ctx
+               (not (identical? (:sci.impl/lineage (nth current 0))
+                                (:sci.impl/lineage home-ctx))))
+          (when-not (compare-and-set! home current true) (recur)))))
+    true)
+  world/ITypeData
+  (-data-for [this]
+    ;; the hot path of type methods: one read of the home; a world's own
+    ;; slot counts also before a home is elected (an imported type, a
+    ;; definition between its slot write and its election)
+    (let [h @home]
+      (world/type-data-at this (when (vector? h) (nth h 1)) true data)))
+  (-own-data [this clone]
+    (world/own-type-data this data clone))
+  (-own-data! [this clone]
+    (let [d data]
+      (world/own-type-data! this #(world/type-data-of this true d) clone
+                            (primary-mirror-root this))))
+  IWorldMirror
+  (-mirror-root! [_ v] (set! data v))
+  (-mirror-meta! [_ m] (set! data m))
   sci.impl.types/IBox
-  (getVal [this] (world/type-data this data))
+  (getVal [this] (let [h @home] (world/type-data-at this (when (vector? h) (nth h 1)) false data)))
   (setVal [this v]
     (if (world/current-world)
       (do
-        (world/reset-type-data! this v)
-        (when (world/primary-world?) (set! data v))
+        (world/reset-type-data! this v (primary-mirror-root this))
         v)
       (set! data v)))
   Object
   ;; NOTE: returns "user.Foo" rather than "class user.Foo" (unlike java.lang.Class).
   ;; Changing this would break downstream libs (e.g. prismatic/schema).
   (toString [this]
-    (str (:sci.impl/type-name (world/type-data this data))))
+    ;; The name never changes and the host field always has it, so printing
+    ;; a type works without its world (also once that world is retired).
+    (str (or (:sci.impl/type-name data)
+             (:sci.impl/type-name (let [h @home] (world/type-data-at this (when (vector? h) (nth h 1)) false data))))))
 
   ;; meta is only supported to get our implementation! keys out
   #?@(:cljd
       [IMeta
-       (-meta [this] (world/type-data this data))]
+       (-meta [this] (let [h @home] (world/type-data-at this (when (vector? h) (nth h 1)) false data)))]
       :clj
       [clojure.lang.IMeta
-       (meta [this] (world/type-data this data))]
+       (meta [this] (let [h @home] (world/type-data-at this (when (vector? h) (nth h 1)) false data)))]
       :cljs
       [IMeta
-       (-meta [this] (world/type-data this data))])
+       (-meta [this] (let [h @home] (world/type-data-at this (when (vector? h) (nth h 1)) false data)))])
 
   ;; support alter-meta! for storing print-method etc.
   #?@(:cljd
@@ -44,28 +99,27 @@
        (-reset-meta! [this m]
          (if (world/current-world)
            (do
-             (world/reset-type-data! this m)
-             (when (world/primary-world?) (set! data m))
+             (world/reset-type-data! this m (primary-mirror-root this))
              m)
            (set! data m)))]
       :clj
       [clojure.lang.IReference
+       ;; In a world `f` runs outside every world lock (the monitor only
+       ;; orders alterMeta callers); resetMeta takes no monitor there, as it
+       ;; may run inside a publication.
        (alterMeta [this f args]
                   (locking this
                     (if (world/current-world)
-                      (let [m (world/alter-type-data!
-                               this (world/type-data this data) f args)]
-                        (when (world/primary-world?) (set! data m))
-                        m)
+                      (world/alter-type-data!
+                       this (world/type-data-of this true data) f args
+                       (primary-mirror-root this))
                       (set! data (apply f data args)))))
        (resetMeta [this m]
-                  (locking this
-                    (if (world/current-world)
-                      (do
-                        (world/reset-type-data! this m)
-                        (when (world/primary-world?) (set! data m))
-                        m)
-                      (set! data m))))])
+                  (if (world/current-world)
+                    (do
+                      (world/reset-type-data! this m (primary-mirror-root this))
+                      m)
+                    (locking this (set! data m))))])
 
   types/HasName
   (getName [this] (str this)))
@@ -84,11 +138,13 @@
 (defn notify-watches [ref watches old-val new-val]
   (when watches
     (when (pos? (count watches))
-      (reduce-kv (fn [_ k f]
-                   (f k ref old-val new-val)
-                   nil)
-                 nil
-                 watches)))
+      ;; Watches are user code: inside a publication (a def) they run after it.
+      (world/run-after-publication!
+       #(reduce-kv (fn [_ k f]
+                     (f k ref old-val new-val)
+                     nil)
+                   nil
+                   watches))))
   ref)
 
 (deftype ^{:doc "Representation of a SCI var, created e.g. with `(defn foo [])`
@@ -113,9 +169,22 @@
          ns
          #?(:cljd ^:mutable world-tracked
             :clj ^:volatile-mutable world-tracked
-            :cljs ^:mutable world-tracked)]
+            :cljs ^:mutable world-tracked)
+         ;; trusted `:sci/built-in` (`sci.impl.world/IBuiltIn`), never read
+         ;; from the metadata
+         #?(:cljd ^:mutable built-in
+            :clj ^:volatile-mutable built-in
+            :cljs ^:mutable built-in)]
   ;; marker interface, clj only for now
   #?@(:cljd [] :clj [sci.lang.IVar])
+  world/IBuiltIn
+  (-built-in? [_] (boolean built-in))
+  (-set-built-in! [this b]
+    #?(:cljd (set! built-in (boolean b))
+       :default (set! (.-built-in this) (boolean b))))
+  IWorldMirror
+  (-mirror-root! [_ v] (vars/bumping-set! root v))
+  (-mirror-meta! [_ m] (set! meta m))
   world/IWorldTracked
   (-world-tracked? [_] (boolean world-tracked))
   (-world-home-ctx [_] (when (map? world-tracked) world-tracked))
@@ -143,9 +212,7 @@
           current-meta (if world-tracked (world/var-meta this meta) meta)]
       (vars/with-writeable-var this current-meta
         (if (world/current-world)
-          (do (world/register-var! this v current-meta)
-              (when (world/primary-world?)
-                (vars/bumping-set! root v)))
+          (world/register-var! this v current-meta nil (primary-mirror-root this))
           (vars/bumping-set! root v)))
       (notify-watches this (world/var-watches this watches) old-root v))
     ;; this is the return value for alter-var-root which should be the only place calling bindRoot directly
@@ -169,11 +236,16 @@
     ;; A Var can be marked ^:dynamic after this read site was analyzed. Keep
     ;; the same late binding-frame check as deref while retaining the resolved
     ;; root slot for the common non-dynamic case.
-    (if thread-bound
-      (if-let [tbox (vars/get-thread-binding this)]
-        (types/getVal tbox)
-        (world/var-value-at slot root))
-      (world/var-value-at slot root)))
+    (let [x (if thread-bound
+              (if-let [tbox (vars/get-thread-binding this)]
+                (types/getVal tbox)
+                (world/var-value-at slot root))
+              (world/var-value-at slot root))]
+      (if (identical? x world/absent)
+        ;; no realization in the active world: the full read consults the
+        ;; Var's home (its value, or the retired error)
+        (world/var-value this root)
+        x)))
   (toSymbol [this]
     ;; if we have at least a name from metadata, then build the symbol from that
     (let [current-meta (if world-tracked (world/var-meta this meta) meta)]
@@ -198,9 +270,8 @@
             ;; A newly interned Var has no slot yet, especially in a child
             ;; world. Registering here preserves unboundness without mutating
             ;; the shared direct root.
-            (world/register-var! this unbound current-meta)
-            (when (world/primary-world?)
-              (vars/bumping-set! (.-root this) unbound)))
+            (world/register-var! this unbound current-meta nil
+                                 (primary-mirror-root this)))
           (vars/bumping-set! (.-root this) (vars/->SciUnbound this))))))
   (hasRoot [this]
     (not (instance? #?(:cljd vars/SciUnbound
@@ -223,17 +294,13 @@
          :cljs (types/setVal b v))
       #?(:cljd (if (:unrestricted sci.ctx-store/*ctx*)
                  (if (world/current-world)
-                   (do (world/reset-value! this v)
-                       (when (world/primary-world?)
-                         (set! (.-root this) v)))
+                   (world/reset-value! this v (primary-mirror-root this))
                    (set! (.-root this) v))
                  (throw-root-binding this))
          :clj (throw-root-binding this)
          :cljs (if (:unrestricted sci.ctx-store/*ctx*)
                  (if (world/current-world)
-                   (do (world/reset-value! this v)
-                       (when (world/primary-world?)
-                         (vars/bumping-set! (.-root this) v)))
+                   (world/reset-value! this v (primary-mirror-root this))
                    (vars/bumping-set! (.-root this) v))
                  (throw-root-binding this)))))
   (getVal [this] (if world-tracked (world/var-value this root) root))
@@ -254,9 +321,11 @@
                        (-write writer "#'")
                        (-pr-writer (vars/toSymbol a) writer opts)))
   #?(:cljd IMeta :clj clojure.lang.IMeta :cljs IMeta)
-  #?(:cljd (-meta [this] (if world-tracked (world/var-meta this meta) meta))
-     :clj (clojure.core/meta [this] (if world-tracked (world/var-meta this meta) meta))
-     :cljs (-meta [this] (if world-tracked (world/var-meta this meta) meta)))
+  ;; `:sci/built-in` as the trusted flag says (`vars/flag-meta`), in every
+  ;; world, also one whose metadata predates the flag
+  #?(:cljd (-meta [this] (vars/flag-meta (if world-tracked (world/var-meta this meta) meta) (world/-built-in? this)))
+     :clj (clojure.core/meta [this] (vars/flag-meta (if world-tracked (world/var-meta this meta) meta) (world/-built-in? this)))
+     :cljs (-meta [this] (vars/flag-meta (if world-tracked (world/var-meta this meta) meta) (world/-built-in? this))))
   ;; #?(:clj Comparable :cljs IEquiv)
   ;; (-equiv [this other]
   ;;   (if (instance? Var other)
@@ -267,44 +336,56 @@
   ;;   (hash-symbol sym))
   #?@(:cljd [] :clj [clojure.lang.IReference
                      (alterMeta [this f args]
-                                (world/call-with-var-context
-                                 this
-                                 (fn []
-                                   (let [current-meta (world/var-meta this meta)]
-                                     (vars/with-writeable-var this current-meta
-                                       (locking this
-                                         (if (world/current-world)
-                                           (let [m (world/alter-var-meta! this current-meta f args)]
-                                             (when (world/primary-world?)
-                                               (set! (.-meta this) m))
-                                             m)
-                                           (set! (.-meta this) (apply f meta args)))))))))
+                                ;; provenance before the Var's context is selected
+                                (let [source (vars/meta-write-source)
+                                      f (vars/meta-fn this f source)]
+                                  (world/call-with-var-context
+                                   this
+                                   (fn []
+                                     (let [current-meta (world/var-meta this meta)]
+                                       (vars/with-writeable-var this current-meta
+                                         ;; In a world `f` runs outside every
+                                         ;; world lock; the monitor only orders
+                                         ;; alterMeta callers.
+                                         (locking this
+                                           (vars/commit-built-in!
+                                            this
+                                            (if (world/current-world)
+                                              (world/alter-var-meta! this current-meta f args
+                                                                     (primary-mirror-meta this))
+                                              (set! (.-meta this) (apply f meta args)))
+                                            source))))))))
                      (resetMeta [this m]
-                                (world/call-with-var-context
-                                 this
-                                 (fn []
-                                   (let [current-meta (world/var-meta this meta)]
-                                     (vars/with-writeable-var this current-meta
-                                       (locking this
+                                (let [source (vars/meta-write-source)
+                                      m (vars/meta-to-write this m source)]
+                                  (world/call-with-var-context
+                                   this
+                                   (fn []
+                                     (let [current-meta (world/var-meta this meta)]
+                                       (vars/with-writeable-var this current-meta
+                                         ;; No monitor in a world: this may run
+                                         ;; inside a publication (def).
                                          (if (world/current-world)
-                                           (do (world/reset-var-meta! this m)
-                                               (when (world/primary-world?)
-                                                 (set! (.-meta this) m))
-                                               m)
-                                           (set! (.-meta this) m))))))))])
+                                           (do (world/reset-var-meta! this m (primary-mirror-meta this))
+                                               (vars/commit-built-in! this m source))
+                                           (locking this
+                                             (vars/commit-built-in! this (set! (.-meta this) m) source)))))))))])
   #?@(:cljd [types/IResetMeta
              (-reset-meta! [this m]
-               (world/call-with-var-context
-                this
-                (fn []
-                  (let [current-meta (world/var-meta this meta)]
-                    (vars/with-writeable-var this current-meta
-                      (if (world/current-world)
-                        (do (world/reset-var-meta! this m)
-                            (when (world/primary-world?)
-                              (set! (.-meta this) m))
-                            m)
-                        (set! (.-meta this) m)))))))
+               (let [source (vars/meta-write-source)
+                     m (vars/meta-to-write this m source)]
+                 (world/call-with-var-context
+                  this
+                  (fn []
+                    (let [current-meta (world/var-meta this meta)]
+                      (vars/with-writeable-var this current-meta
+                        (vars/commit-built-in!
+                         this
+                         (if (world/current-world)
+                           (do (world/reset-var-meta! this m (primary-mirror-meta this))
+                               m)
+                           (set! (.-meta this) m))
+                         source)))))))
              IWatchable
              (-add-watch [this key watch-fn]
                          (world/call-with-var-context
@@ -492,42 +573,66 @@
       directly."}
     Namespace [name #?(:cljd ^:mutable meta
                        :clj ^:volatile-mutable meta
-                       :cljs ^:mutable meta)]
+                       :cljs ^:mutable meta)
+               ;; trusted `:sci/built-in` (`sci.impl.world/IBuiltIn`)
+               #?(:cljd ^:mutable built-in
+                  :clj ^:volatile-mutable built-in
+                  :cljs ^:mutable built-in)]
+  world/IBuiltIn
+  (-built-in? [_] (boolean built-in))
+  (-set-built-in! [this b]
+    #?(:cljd (set! built-in (boolean b))
+       :default (set! (.-built-in this) (boolean b))))
   Object
   (toString [_]
     (str name))
   types/HasName
   (getName [_] name)
+  IWorldMirror
+  (-mirror-root! [_ m] (set! meta m))
+  (-mirror-meta! [_ m] (set! meta m))
   #?(:cljd IMeta :clj clojure.lang.IMeta :cljs IMeta)
-  #?(:cljd (-meta [this] (world/namespace-meta this meta))
-     :clj (clojure.core/meta [this] (world/namespace-meta this meta))
-     :cljs (-meta [this] (world/namespace-meta this meta)))
+  #?(:cljd (-meta [this] (vars/flag-meta (world/namespace-meta this meta) (world/-built-in? this)))
+     :clj (clojure.core/meta [this] (vars/flag-meta (world/namespace-meta this meta) (world/-built-in? this)))
+     :cljs (-meta [this] (vars/flag-meta (world/namespace-meta this meta) (world/-built-in? this))))
   #?@(:cljd [types/IResetMeta
              (-reset-meta! [this m]
-               (let [current-meta (world/namespace-meta this meta)]
+               (let [source (vars/meta-write-source)
+                     m (vars/meta-to-write this m source)
+                     current-meta (world/namespace-meta this meta)]
                  (vars/with-writeable-namespace this current-meta
-                   (if (world/current-world)
-                     (do (world/reset-namespace-meta! this m)
-                         (when (world/primary-world?) (set! meta m))
-                         m)
-                     (set! meta m)))))]
+                   (vars/commit-built-in!
+                    this
+                    (if (world/current-world)
+                      (do (world/reset-namespace-meta! this m (primary-mirror-meta this))
+                          m)
+                      (set! meta m))
+                    source))))]
       :clj [clojure.lang.IReference
             (alterMeta [this f args]
-                       (let [current-meta (world/namespace-meta this meta)]
+                       (let [source (vars/meta-write-source)
+                             f (vars/meta-fn this f source)
+                             current-meta (world/namespace-meta this meta)]
                          (vars/with-writeable-namespace this current-meta
                            (locking this
-                             (if (world/current-world)
-                               (let [m (world/alter-namespace-meta!
-                                        this current-meta f args)]
-                                 (when (world/primary-world?) (set! meta m))
-                                 m)
-                               (set! meta (apply f meta args)))))))
+                             (vars/commit-built-in!
+                              this
+                              (if (world/current-world)
+                                (world/alter-namespace-meta!
+                                 this current-meta f args (primary-mirror-meta this))
+                                (set! meta (apply f meta args)))
+                              source)))))
             (resetMeta [this m]
-                       (let [current-meta (world/namespace-meta this meta)]
+                       (let [source (vars/meta-write-source)
+                             m (vars/meta-to-write this m source)
+                             current-meta (world/namespace-meta this meta)]
                          (vars/with-writeable-namespace this current-meta
-                           (locking this
-                             (if (world/current-world)
-                               (do (world/reset-namespace-meta! this m)
-                                   (when (world/primary-world?) (set! meta m))
-                                   m)
-                               (set! meta m))))))]))
+                           (if (world/current-world)
+                             (do (world/reset-namespace-meta! this m (primary-mirror-meta this))
+                                 (vars/commit-built-in! this m source))
+                             (locking this (vars/commit-built-in! this (set! meta m) source))))))]))
+
+(defn new-type
+  "A SCI type with type data `data` and no home yet."
+  [data]
+  (->Type data (atom nil)))

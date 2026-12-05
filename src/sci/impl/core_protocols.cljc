@@ -3,7 +3,7 @@
   (:refer-clojure :exclude [deref -deref -swap! -reset! inst-ms inst-ms*])
   (:require
    [sci.impl.deftype]
-   #?(:cljd [sci.impl.multimethods :as mm])
+   #?@(:cljs [] :default [[sci.impl.multimethods :as mm]])
    #?(:cljs [sci.impl.copy-vars :as copy-vars])
    [sci.impl.records]
    [sci.impl.refs :as refs]
@@ -34,14 +34,21 @@
                              :default
                              (fn [ref] (clojure.core/deref ref))})))
    :clj
-   (do (defmulti deref types/type-impl)
+   (do (defmulti deref types/type-method-dispatch)
 
-       (defmethod deref :sci.impl.protocols/reified [ref]
-         (let [methods (types/getMethods ref)]
-           ((get methods 'deref) ref)))
+       (defmethod deref :sci.impl.protocols/reified
+         ([ref]
+          (let [methods (types/getMethods ref)]
+            ((get methods 'deref) ref)))
+         ([ref timeout-ms timeout-val]
+          (let [methods (types/getMethods ref)]
+            ((get methods 'deref) ref timeout-ms timeout-val))))
 
-       (defmethod deref :default [ref]
-         (clojure.core/deref ref)))
+       (defmethod deref :default
+         ([ref]
+          (clojure.core/deref ref))
+         ([ref timeout-ms timeout-val]
+          (clojure.core/deref ref timeout-ms timeout-val))))
    ;; on CLJS sci types implement IDeref natively (per-type/per-instance
    ;; protocol slots), so plain cljs.core/deref dispatches into sci impls
    :cljs nil)
@@ -69,6 +76,10 @@
         (vars/getRawRoot x)
         (if (refs/sci-atom? x)
         (clojure.core/deref x)
+        ;; A SCI type instance is never a world-tracked handle (its fields
+        ;; are managed slots); its deref method is in its Type's world data.
+        (if (instance? sci.impl.types.SciTypeInstance x)
+         (types/type-call deref :clojure.lang/deref (types/-get-type x) x)
         (if (and (world/primary-world?)
                (instance? clojure.lang.IDeref x))
          (clojure.core/deref x)
@@ -77,9 +88,13 @@
              v
              (if (instance? clojure.lang.IDeref x)
                (clojure.core/deref x)
-               (deref x))))))))
-     ([x & args]
-      (apply clojure.core/deref x args)))
+               (deref x)))))))))
+     ([x timeout-ms timeout-val]
+      (cond (instance? clojure.lang.IBlockingDeref x)
+            (clojure.core/deref x timeout-ms timeout-val)
+            (instance? sci.impl.types.SciTypeInstance x)
+            (types/type-call deref :clojure.lang/deref (types/-get-type x) x timeout-ms timeout-val)
+            :else (deref x timeout-ms timeout-val))))
    :cljs
    (defn forkable-deref* [x]
      (if (utils/var? x)
@@ -105,28 +120,41 @@
   (apply refs/atom x options))
 
 (defn forkable-volatile!*
-  "Creates a volatile whose value is owned by the active SCI world."
+  "Creates a volatile whose value is owned by the active SCI world. In a
+  forked world the value lives only in that world's slots: the lineage
+  registry keeps the volatile for the lineage's lifetime, so its host field
+  stays nil (a host deref outside any world reads nil)."
   [x]
-  (let [v (clojure.core/volatile! x)]
+  (let [child? (and (world/current-world) (not (world/primary-world?)))
+        v (clojure.core/volatile! (when-not child? x))]
     (world/register! v x)
     v))
+
+(defn- primary-root-write!
+  "A host atom's root write (it ran user code) in a still-mutable primary
+   world, then the fork race check (`world/sync-primary-root!`)."
+  [ref result]
+  (world/sync-primary-root! ref #(clojure.core/deref ref))
+  result)
+
+(defn- mutable-primary-vreset! [v x]
+  (world/mutable-primary-write! v x #(clojure.core/vreset! v %)))
 
 (defn forkable-vreset!*
   [v x]
   (if (world/mutable-primary-world?)
-    (clojure.core/vreset! v x)
+    (mutable-primary-vreset! v x)
     (if (world/tracked? v)
       (if (world/primary-world?)
-        (let [new (clojure.core/vreset! v x)]
-          (world/reset-value! v new)
-          new)
+        ;; slot and volatile in one slot section
+        (world/reset-value! v x #(clojure.core/vreset! v %))
         (world/reset-value! v x))
       (clojure.core/vreset! v x))))
 
 (defn forkable-vswap!*
   [v f & args]
   (if (world/mutable-primary-world?)
-    (clojure.core/vreset! v (apply f (clojure.core/deref v) args))
+    (mutable-primary-vreset! v (apply f (clojure.core/deref v) args))
     (if (world/tracked? v)
       (forkable-vreset!* v (apply f (tracked-value v) args))
       (clojure.core/vreset! v (apply f (clojure.core/deref v) args)))))
@@ -145,11 +173,14 @@
   nil)
 
 (defn- swap-tracked! [ref f args]
+  ;; A realized primary: the host atom's swap runs user code, so its root is
+  ;; written first and published to the slot after it (not atomically with
+  ;; it). No JVM/CLJS path tracks a host atom; ClojureDart has no threads.
   (if (world/primary-world?)
     (let [new (if args
                 (apply clojure.core/swap! ref f args)
                 (clojure.core/swap! ref f))]
-      (world/reset-value! ref new)
+      (world/sync-primary-root! ref #(clojure.core/deref ref))
       new)
     (world/swap-value! ref f args
                        #(validate-ref! ref %)
@@ -158,7 +189,7 @@
 (defn- reset-tracked! [ref v]
   (if (world/primary-world?)
     (let [new (clojure.core/reset! ref v)]
-      (world/reset-value! ref new)
+      (world/sync-primary-root! ref #(clojure.core/deref ref))
       new)
     (world/reset-tracked! ref v
                           #(validate-ref! ref %)
@@ -168,18 +199,18 @@
   (if (world/primary-world?)
     (let [changed? (clojure.core/compare-and-set! ref old new)]
       (when changed?
-        (world/reset-value! ref new))
+        (world/sync-primary-root! ref #(clojure.core/deref ref)))
       changed?)
     (world/compare-and-set-tracked! ref old new
                                     #(validate-ref! ref %)
                                     #(notify-ref! ref %1 %2))))
 
 #?(:cljd
-   (def cljd-core-ns (lang/->Namespace 'cljd.core nil)))
+   (def cljd-core-ns (lang/->Namespace 'cljd.core nil false)))
 #?(:clj
-   (def clj-lang-ns (lang/->Namespace 'clojure.lang nil)))
+   (def clj-lang-ns (lang/->Namespace 'clojure.lang nil false)))
 #?(:cljs
-   (def cljs-core-ns (lang/->Namespace 'cljs.core nil)))
+   (def cljs-core-ns (lang/->Namespace 'cljs.core nil false)))
 
 (def deref-protocol
   #?(:cljd
@@ -201,6 +232,15 @@
       'cljs.core.IDeref
       (copy-vars/protocol-entry IDeref cljs-core-ns)
       {:ns cljs-core-ns})))
+
+#?(:clj
+   (def blocking-deref-protocol
+     (utils/new-var
+      'clojure.lang.IBlockingDeref
+      {:class clojure.lang.IBlockingDeref
+       :methods #{deref}
+       :ns clj-lang-ns}
+      {:ns clj-lang-ns})))
 
 ;;;; end IDeref
 
@@ -227,7 +267,7 @@
                              :default
                              (fn [ref f & args]
                                (apply clojure.core/swap! ref f args))})))
-   :clj (defmulti swap types/type-impl))
+   :clj (defmulti swap types/type-method-dispatch))
 #?(:cljd
    (def -reset!
      (mm/->SciMultiFn '-reset! types/type-impl :default
@@ -236,10 +276,10 @@
                                ((get (types/getMethods ref) '-reset!) ref v))
                              :default
                              (fn [ref v] (reset! ref v))})))
-   :clj (defmulti reset types/type-impl))
-#?(:clj (defmulti compareAndSet types/type-impl))
-#?(:clj (defmulti swapVals types/type-impl))
-#?(:clj (defmulti resetVals types/type-impl))
+   :clj (defmulti reset types/type-method-dispatch))
+#?(:clj (defmulti compareAndSet types/type-method-dispatch))
+#?(:clj (defmulti swapVals types/type-method-dispatch))
+#?(:clj (defmulti resetVals types/type-method-dispatch))
 
 ;;;; Protocol methods
 
@@ -321,7 +361,7 @@
 
        (and (world/mutable-primary-world?)
             (instance? clojure.lang.IAtom ref))
-       (apply clojure.core/swap! ref f args)
+       (primary-root-write! ref (apply clojure.core/swap! ref f args))
 
        (world/tracked? ref)
        (swap-tracked! ref f args)
@@ -354,7 +394,7 @@
 
        (and (world/mutable-primary-world?)
             (instance? cljd.core/Atom ref))
-       (apply clojure.core/swap! ref f args)
+       (primary-root-write! ref (apply clojure.core/swap! ref f args))
 
        (world/tracked? ref)
        (swap-tracked! ref f args)
@@ -374,7 +414,7 @@
 
        (and (world/mutable-primary-world?)
             (instance? cljd.core/Atom ref))
-       (clojure.core/reset! ref v)
+       (primary-root-write! ref (clojure.core/reset! ref v))
 
        (world/tracked? ref)
        (reset-tracked! ref v)
@@ -393,7 +433,7 @@
 
        (and (world/mutable-primary-world?)
             (instance? clojure.lang.IAtom ref))
-       (clojure.core/reset! ref v)
+       (primary-root-write! ref (clojure.core/reset! ref v))
 
        (world/tracked? ref)
        (reset-tracked! ref v)
@@ -426,7 +466,7 @@
 
        (and (world/mutable-primary-world?)
             (instance? cljd.core/Atom ref))
-       (clojure.core/compare-and-set! ref old new)
+       (primary-root-write! ref (clojure.core/compare-and-set! ref old new))
 
        (world/tracked? ref)
        (compare-and-set-tracked!* ref old new)
@@ -441,7 +481,7 @@
 
        (and (world/mutable-primary-world?)
             (instance? clojure.lang.IAtom ref))
-       (clojure.core/compare-and-set! ref old new)
+       (primary-root-write! ref (clojure.core/compare-and-set! ref old new))
 
        (world/tracked? ref)
        (compare-and-set-tracked!* ref old new)
@@ -474,12 +514,12 @@
 
        (and (world/mutable-primary-world?)
             (instance? clojure.lang.IAtom ref))
-       (apply clojure.core/swap-vals! ref f args)
+       (primary-root-write! ref (apply clojure.core/swap-vals! ref f args))
 
        (world/tracked? ref)
        (if (world/primary-world?)
          (let [ret (apply clojure.core/swap-vals! ref f args)]
-           (world/reset-value! ref (nth ret 1))
+           (world/sync-primary-root! ref #(clojure.core/deref ref))
            ret)
          (let [old (world/value ref nil)
                new (swap-tracked! ref f args)]
@@ -499,12 +539,12 @@
 
        (and (world/mutable-primary-world?)
             (instance? clojure.lang.IAtom ref))
-       (clojure.core/reset-vals! ref v)
+       (primary-root-write! ref (clojure.core/reset-vals! ref v))
 
        (world/tracked? ref)
        (if (world/primary-world?)
          (let [ret (clojure.core/reset-vals! ref v)]
-           (world/reset-value! ref (nth ret 1))
+           (world/sync-primary-root! ref #(clojure.core/deref ref))
            ret)
          (let [old (world/value ref nil)
                new (reset-tracked! ref v)]
@@ -526,11 +566,16 @@
    :clj
    (defn deref*
      ([x]
-      (if (instance? clojure.lang.IDeref x)
-        (clojure.core/deref x)
-        (deref x)))
-     ([x & args]
-      (apply clojure.core/deref x args)))
+      (cond (instance? clojure.lang.IDeref x) (clojure.core/deref x)
+            (instance? sci.impl.types.SciTypeInstance x)
+            (types/type-call deref :clojure.lang/deref (types/-get-type x) x)
+            :else (deref x)))
+     ([x timeout-ms timeout-val]
+      (cond (instance? clojure.lang.IBlockingDeref x)
+            (clojure.core/deref x timeout-ms timeout-val)
+            (instance? sci.impl.types.SciTypeInstance x)
+            (types/type-call deref :clojure.lang/deref (types/-get-type x) x timeout-ms timeout-val)
+            :else (deref x timeout-ms timeout-val))))
    :cljs
    (defn deref* [x]
      (clojure.core/deref x)))
@@ -705,7 +750,8 @@
        :cljs (cljs.core/implements? types/SciTypeInstance x))
     ;; cljd has no get-method, query the SciMultiFn method-table directly
     #?(:cljd (boolean (mm/get-method-impl types/sci-invoke (types/type-impl x)))
-       :default (boolean (get-method types/sci-invoke (types/type-impl x))))
+       :clj (boolean (mm/get-method-impl types/sci-invoke (types/type-impl x)))
+       :cljs (boolean (get-method types/sci-invoke (types/type-impl x))))
     #?@(:cljd [(instance? types/Reified x)
                (boolean (get (types/getMethods x) '-invoke))]
         :clj [(instance? clojure.lang.IFn x) true]
@@ -724,7 +770,7 @@
 
 #?(:clj
    (do
-     (defmulti inst-ms* types/type-impl)
+     (defmulti inst-ms* types/type-method-dispatch)
 
      (defmethod inst-ms* :sci.impl.protocols/reified [x]
        (let [methods (types/getMethods x)]

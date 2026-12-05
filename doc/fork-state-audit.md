@@ -93,7 +93,7 @@ continuation wrapper for Promise `then`, `catch`, and `finally`: unlike an
 independent task's shallow frame, it retains the persistent parent chain so a
 continuation can leave a `binding` scope entered before `await`. Both the world
 and dynamic bindings therefore survive suspension. A running Future is still
-a non-copyable host resource.
+not copied: a child gets a forked future in its place (see below).
 
 CLJS and ClojureDart still use one volatile execution-state cell rather than a
 general async-local facility. Managed Promise continuations install and
@@ -105,8 +105,8 @@ yet.
 
 Keep two APIs and make their distinction explicit:
 
-- `fork` remains a quiescent heap/world snapshot and captures no running
-  bindings.
+- `fork` remains a heap/world snapshot (a cut between individual writes,
+  taken without waiting for evaluations) and captures no running bindings.
 - A future `fork-execution` operates only at a suspension point and snapshots
   `(world, binding-frame, continuation, resource capabilities)`.
 
@@ -136,20 +136,26 @@ child-only dynamic metadata cannot affect a nested parent evaluation.
 | SCI mutable deftype fields | Stable instance handle with one managed persistent field-map slot | Implemented across closures/containers; CLJS direct roots may also be copied onto the child native-protocol prototype |
 | `*loaded-libs*` | Built-in Var root has a per-cell copier for its host Ref/atom | Implemented; keeps the host representation while loaded sets diverge |
 | Delay | Stable SCI handle with world-local pending/realized state | Implemented; pending realizations split, while cached outcomes are inherited according to host delay semantics |
-| Lazy sequence realization | One host lazy cell/cache | Direct world-cell values are rejected as affine; managed lazy continuations remain future work |
+| Lazy sequence realization | Logical owner with independent per-world caches on JVM/JS | SCI lazy bodies and supported core producers are managed; foreign native lazy values remain affine. Retire discarded worlds with `sci/retire!`. See [managed laziness](managed-laziness.md). |
 | SCI `memoize` cache | Closure owns a fork-local `SciAtom` cache | Implemented; inherited entries are shared as immutable values and later cache fills diverge |
 | JVM Promise | Stable SCI handle with world-local pending/delivered state | Implemented; a pending child has no inherited waiters and delivery is branch-local |
 | CLJS Promise | Native asynchronous host value | Direct world-cell values are rejected as external; `:fork-fn` must choose deliberate sharing or application virtualization |
-| Future / async task | Work launched through the binding conveyor runs in its captured world; a managed fork waits for it | A still-pending direct host Future is rejected; a completed Future may be shared as immutable task outcome state |
+| Future / async task | Work launched through the binding conveyor runs in its captured world; a fork does not wait for it | A Future completed before the cut is shared as immutable task outcome state; one pending or running at the cut forks as a completed future whose deref throws `{:type :sci/forked-future}` |
 | Transient collection | Detected as affine when directly stored in a world cell | Fork rejected by default; `:fork-fn` may impose an explicit application policy |
 | JVM array / CLJS JavaScript array | Shallow-copied once per source identity | Implemented for direct world-cell values; nested elements retain their own policy |
 | Host atom/ref/agent/volatile/native multimethod, common JVM atomic/synchronization holders | Detected as unmanaged mutable or affine host state | Fork rejected by default; `Forkable` wrapper or `:fork-fn` must choose copy or sharing |
 | Plain JS object / mutable host collection | Same host object | Shared unless it implements `Forkable` or `:fork-fn` copies it |
 | JVM/CLJS SCI multimethod tables, preferences, and caches | Stable `SciMultiFn` handle with a fork-local host dispatch engine | Implemented; method mutations use copy-on-write and caches are rebuilt per fork |
+| JVM built-in interface methods of SCI types (`IDeref`, `IFn`, `IAtom`, `Object`, `Inst`, ...) | Stored in the `Type`'s metadata (upstream 0.15.60), which is the Type's world-local data slot; the built-in host `MultiFn`s hold one shared `:sci.impl/type-method` trampoline | Implemented; before 0.15.60 these methods lived in the process-global host `MultiFn` and a child's `defmethod` changed its parent. Lookup, as for a Var: the active world's own definition, else the type's home (the world that evaluated the deftype); analysis only declares. Writes from a world without the definition copy it first (CLJS prototype too). A retired home refuses user methods; printing falls back to the default form; record hash/= are field-based |
 | ClojureDart SCI multimethod tables | Stable `SciMultiFn` with a dense world-local persistent method map | Implemented for interpreter-created exact-dispatch multimethods; built-in runtime tables remain global |
 | SCI protocol extension registries | Protocol Vars and method multimethods are world-local | Implemented; CLJS native prototypes isolate copied world-cell instances, while opaque closure-only instances retain their creation prototype |
 | Record hash caches | Shared memoized hash only | Benign derived state if records remain immutable |
 | Exception callstack side table (JVM `utils/recorded-callstacks`) | One process-wide weak map from exception identity to its SCI callstack, filled when an exception is raised and read by `callstack-of` | Benign derived state: keyed by exception identity, and an exception's callstack does not change across worlds |
+| Type host field shared across contexts | A forkable primary mirrors its own writes to a Type into the Type's host field, also for a Type it received through `:namespaces` from another context | Known issue (as in 0.15.59-replikativ.9): such a primary's `print-method`/`alter-meta!` changes the defining context too. A single owner of the mirror (the home primary) would fix it |
+| Saved generated constructors after redefinition | `->R` and `(R. x)` reach the type through the constructor Var, the generated `import` through the name | As upstream SCI: after `R` is redefined they construct the new definition (a saved `map->R` keeps the old) |
+| CLJS JIT-compiled interpreted fns called from the host | The compiled JS fn does not enter its world (`world/call-with-context`), unlike the interpreted path | Known gap: such a call reads a world-local Var's host root (nil for a Var only a child defines) and is not refused after its world is retired. SCI type methods are guarded separately (the type's home and the managed state they read) |
+| Protocol `:satisfies`/`:implementers` name sets | Written into the protocol Var (world-local) when a `deftype`/`defrecord` is *analysed*; dispatch uses the Type handle and its methods installed at evaluation | Upstream behaviour (also without forks: redefining a type with the same name but without the protocol leaves its name in the set). Under forks, analysis in one world and definition in another can make `satisfies?`/`(instance? P x)` report an implementation that `extends?` and dispatch do not see. The built-in JVM interfaces (`IDeref`, ...) read the definition instead and agree with dispatch |
+| Core refers cache (`namespaces/core-refers-cache`) | One process-wide volatile keyed by the identity of the `clojure.core` namespace map, filtering out vars whose metadata is `:private`; since 0.15.60 also read by `ns-unmap` and `ns-map` | Derived state over world-local Var metadata: a world that changes `:private` on a non-built-in `clojure.core` var could see another world's cached result; built-in vars are read-only. Key it by world, or rebuild per world, if `clojure.core` vars become mutable per world |
 | Watches with external effects | Shared callback registrations | Must be copied, shared, or prohibited explicitly by capability |
 | RNG, `gensym`, clock, UUID | Host/global nondeterministic source | External capability; not reproducibly forked |
 | Readers, writers, streams, iterators, regex matchers, mutable Java collections | Mutable/consuming host resource | Known JVM direct values are rejected; explicitly share or virtualize with `Forkable`/`:fork-fn` |
@@ -270,19 +276,18 @@ pending(thunk) -> running(owner) -> success(value)
                               \-> failure(exception)
 ```
 
-A quiescent world fork copies `pending`, `success`, or `failure`. `running`
-should be impossible for an evaluation-owned delay because fork waits for the
-active form; a delay running in an unmanaged host task is an external resource
-and must block or reject the fork.
+A world fork copies `pending`, `success`, or `failure`; a delay that is
+`running` when the fork copies forks as `pending`, and the child runs the
+thunk again in its own world. The fork does not wait for the running thunk.
 
-This is now implemented with a stable `SciDelay` and one managed state slot.
+This is implemented with a stable `SciDelay` and one managed state slot.
 The host delay inside a pending state supplies the normal once-only and
-concurrent-force behavior. Forking a still-pending state constructs a fresh
-host delay over the same thunk; forking an already realized state records its
-value or thrown exception directly. JVM Clojure caches a thrown exception,
-while ClojureScript leaves a throwing delay pending and retryable; SCI retains
-that platform distinction. Because a fork quiesces managed evaluation, it
-cannot observe an evaluation-owned realization halfway through.
+concurrent-force behavior. A completed realization is published to the slot
+(`success`, or on the JVM `failure`); forking any state that is still
+pending at the cut constructs a fresh host delay over the same thunk, never
+consulting the live host delay. JVM Clojure caches a thrown exception, while
+ClojureScript leaves a throwing delay pending and retryable; SCI retains that
+platform distinction.
 
 ### Promise
 
@@ -304,16 +309,24 @@ not copied into a child.
 ### Future and asynchronous computation
 
 A running host Future cannot be copied honestly. The immediate correction is
-to convey the selected SCI world and hold its evaluation permit whenever the
-future body runs. Fork policy can then choose among explicit sharing, waiting
+to convey the selected SCI world whenever the future body runs. Fork policy can then choose among explicit sharing, waiting
 for completion and copying the result, restartable computation, cancellation,
 or rejection. Full continuation forking requires managed CPS/fiber state.
 
-SCI's managed future conveyor now makes a world fork wait until the body has
-released its evaluation permit. At the generic host-value boundary, a pending
-`Future` is rejected while an already completed or cancelled Future is shared:
-its task lifecycle can no longer diverge, although values reachable from its
-result retain their ordinary shallow host policy. CLJS Promises cannot expose a
+SCI's managed future conveyor runs the body in its captured world; a fork does
+not wait for it. At the generic host-value boundary, a Future already
+completed or cancelled at the cut is shared: its task lifecycle can no longer
+diverge, although values reachable from its result retain their ordinary
+shallow host policy. The copy section records which trusted Futures held in
+world cells (exactly `FutureTask`, `CompletableFuture`, or `clojure.core/future`'s
+wrapper, whose `isDone` is a volatile read) were done when it read them; an
+untrusted Future's `isDone` is host code and is never called. Completion is
+not a SCI write, so each Future is classified at its own moment during the
+copy: related Futures are not cut consistently with each other. A Future
+still pending or running when read, or untrusted, forks as
+`sci.fork/ForkedFuture`: completed and not cancelled, its `deref`/`.get`
+throws an ex-info with ex-data `{:type :sci/forked-future}`. The parent's task
+keeps running and is never waited for, re-run or changed. CLJS Promises cannot expose a
 portable synchronous completion snapshot and are therefore rejected when
 stored directly unless the application supplies a policy.
 
@@ -337,14 +350,25 @@ noise to nine percent. ClojureDart routes its exact-dispatch persistent method
 map through an ordinary world slot; the Dart test suite was unavailable in the
 current environment, so that port still needs verification on a Dart host.
 
+Upstream 0.15.60 moved the methods a SCI type defines for SCI's built-in
+JVM multimethods (`deref`, `invoke`, `toString`, `equals`, `hashCode`,
+`inst-ms*`, ...) out of those process-global host `MultiFn`s into the type's
+metadata. In a forkable context that metadata is the `Type`'s world-local
+data slot, so these methods are now fork-local too. Changing a built-in
+multimethod for any other dispatch value still requires `:unrestricted` and
+then changes the process-global table.
+
 ### Memoization and lazy computation
 
 SCI's `memoize` now closes over a `SciAtom`, so it inherits the parent's cache
 at fork and subsequent fills remain world-local. Cached result values retain
-their ordinary sharing or explicit `Forkable` policy. Lazy sequences are
-harder: their realization cache is a small continuation, and arbitrary lazy
-bodies may perform effects. They belong with the future execution/fiber model
-rather than a generic object copier.
+their ordinary sharing or explicit `Forkable` policy. JVM/JavaScript SCI lazy
+sequences now use logical owners with per-world realization boxes. Forking
+copies pending or completed state without running lazy bodies; weak owner
+indexing avoids a permanent dense slot per element, and explicit retirement
+releases world-dependent cache cycles. A body still executing when the fork
+copies is not continued in the child: its sequence forks as pending. Foreign lazy values
+still require an explicit policy. See [managed laziness](managed-laziness.md).
 
 ### Transients and mutable aggregates
 
@@ -393,6 +417,23 @@ extension installed only after the fork is not retroactively visible through
 that captured instance. Fully solving this requires a managed closure/fiber
 environment or world-routed native protocol dispatch, not a deeper generic
 object copy.
+
+## Upstream fast paths and world selection
+
+Upstream optimizations that touch evaluation must keep a forked child reading
+its own slots. The 0.15.60 merge checked these sites:
+
+| Site | Why it stays world-correct |
+|---|---|
+| Closure copies through `int` index arrays (`analyzer/analyze-fn*`) | Copy only captured locals; captured SCI handles select the world when used |
+| `int` binding indices, `bind-params`, self reference on use | Analysis-time layout only |
+| Inlined `types/eval` (`instance? Eval`, else the value itself) | Every node, including the forkable `VarNode`/`DirectVarNode`, implements `Eval` in its type; nothing is extended to `Eval` by `extend-protocol` |
+| Multi-arity dispatch with precomputed arity fns (`fns/multi-arity-dispatch`) | Each arity fn comes from `fns/fun`, which selects the active world; the dispatcher is registered as an interpreted fn |
+| `invoc-size` nil instead of `zero?` per call (`fns/gen-fn`) | Applied to the forkable and the standard generated bodies alike |
+| `try` extent in a `ThreadLocal` cell instead of `*in-try*` | Only decides error wrapping; restored by `finally` on the evaluating thread |
+| Tag class read at analysis (`eval-instance-method-invocation`) | A host class, the same in every world |
+| Built-in interface methods via `types/type-call` (`world/type-method`) | Reads the type's definition (`world/type-data-of`): the active world's own one directly (its entry is already counted), else the home's inside a counted access. On CLJS, where these methods are native protocol slots or host multimethods and read no type data, the method wrappers, invoke, `toString` and printing first check the type's home (`world/type-usable?`: one volatile read while it is open) |
+| `:env` as an `Env` record (JVM) | Every env update is `assoc`/`update` of its keys, so the record survives; a fork copies the record value inside the copy section |
 
 ## Longer-term definition identity
 

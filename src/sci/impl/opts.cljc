@@ -13,22 +13,47 @@
   #?@(:cljd [] :clj [(:import
                        [sci.impl.types ICustomType])]))
 
-(defn- register-vars! [ctx]
+(defn- install-fork-fns!
+  "Host install time: the copy-time fork fns of `fork-fns` (SCI Var ->
+   copier) for `ctx`'s lineage (`sci.impl.world/install-var-fork-fns!`).
+   Before the Vars are registered, so their descriptors are created with the
+   copier. A standard context has no forks: nothing to install."
+  [ctx fork-fns]
+  (when-let [world (:sci.impl/world ctx)]
+    (when (seq fork-fns)
+      (doseq [[v f] fork-fns]
+        (when-not (and (utils/var? v) (ifn? f))
+          (throw (ex-info ":fork-fns maps SCI Vars to fork functions."
+                          {:var v :fork-fn f}))))
+      (world/install-var-fork-fns! world fork-fns))))
+
+(defn- register-vars!
+  "Register the environment's Vars and namespaces in `ctx`'s world.
+   `loaded-libs` is the `*loaded-libs*` Var `init-env!` just created: SCI's
+   own copier is installed for it first (never through Var metadata)."
+  [ctx loaded-libs]
   (when (:sci.impl/world ctx)
+    (install-fork-fns! ctx {loaded-libs namespaces/fork-loaded-libs})
     (store/with-ctx ctx
       (world/with-active-world
         ctx
         #(do
+         ;; Mark the exact shipped native handles before visiting environment
+         ;; Vars: an embedding may alias one under another namespace/key. Some
+         ;; are not :sci/built-in, which must remain unchanged because it
+         ;; also governs mutation permissions and fork classification.
+         (doseq [v (concat (mapcat vals (vals namespaces/namespaces))
+                          (vals namespaces/forkable-core-overrides))
+                 :when (utils/var? v)]
+           (world/-mark-world-tracked! v nil))
          (doseq [[_ ns-map] (:namespaces @(:env ctx))
                  :let [ns-obj (:obj ns-map)]
                  :when ns-obj]
            (world/register-namespace! ns-obj (meta ns-obj)))
-         (doseq [[_ ns-map] (:namespaces @(:env ctx))
-                 [_ t] (:types ns-map)
-                 :when (utils/sci-type? t)]
-           (world/register-type!
-            t (types/getVal t)
-            #?(:cljs deftype/fork-type-data :default nil)))
+         ;; Types are not registered: registering an existing Type handle
+         ;; neither elects, moves nor erases its home and writes no slot (a
+         ;; world without the type's definition reads its home, else its
+         ;; host field). Only -create-type defines a type.
          (doseq [[_ ns-map] (:namespaces @(:env ctx))
                  [_ v] ns-map
                  :when (and (utils/var? v)
@@ -46,14 +71,17 @@
     mode))
 
 #?(:clj
-   (defrecord Env [namespaces imports load-fn]))
+   (defrecord Env [namespaces imports load-fn class->opts]))
 
 (def namespace-syms (keys namespaces/namespaces))
 
 (defn init-env! [env aliases namespaces classes raw-classes imports
                  load-fn #?(:cljs async-load-fn) #?(:cljs js-libs) ns-aliases]
-  (swap! env (fn [env]
-               (let [env-nss (:namespaces env)
+  ;; returns the `*loaded-libs*` Var this call installed
+  (-> (swap! env (fn [env]
+               (let [env #?(:clj (if (instance? Env env) env (map->Env env))
+                            :default (or env {}))
+                     env-nss (:namespaces env)
                      namespaces (merge-with merge
                                             (or
                                              ;; either the env has already got namespaces
@@ -79,24 +107,18 @@
                                imports)
                      ns-aliases (merge (:ns-aliases env) ns-aliases)
                      #?@(:cljs [js-libs (merge (:js-libs env) js-libs)])]
-                 ;; TODO: is the first case ever hit?
-                 (if-not env
-                   #?(:clj (->Env namespaces imports load-fn)
-                      :default {:namespaces namespaces
-                                :imports imports
-                                :load-fn load-fn
-                                #?@(:cljs [:async-load-fn async-load-fn])})
-                   (assoc env
-                          :namespaces namespaces
-                          :imports imports
-                          :load-fn load-fn
-                          #?@(:cljs [:async-load-fn async-load-fn
-                                     :js-libs js-libs])
-                          :public-class (:public-class classes)
-                          :class->opts (:class->opts classes)
-                          #?@(:cljd [:type->opts (:type->opts classes)])
-                          :raw-classes raw-classes
-                          :ns-aliases ns-aliases))))))
+                 (assoc env
+                        :namespaces namespaces
+                        :imports imports
+                        :load-fn load-fn
+                        #?@(:cljs [:async-load-fn async-load-fn
+                                   :js-libs js-libs])
+                        :public-class (:public-class classes)
+                        :class->opts (:class->opts classes)
+                        #?@(:cljd [:type->opts (:type->opts classes)])
+                        :raw-classes raw-classes
+                        :ns-aliases ns-aliases))))
+      (get-in [:namespaces 'clojure.core '*loaded-libs*])))
 
 (defn process-permissions [prev-perms & permissions]
   (not-empty (into prev-perms (comp cat (map strip-core-ns)) permissions)))
@@ -287,6 +309,7 @@
            unrestricted
            runtime-mode
            fork-fn
+           fork-fns
            #?(:cljs async-load-fn)
            #?(:cljs js-libs)
            ns-aliases]}]
@@ -302,7 +325,7 @@
                                       {'clojure.core
                                        namespaces/forkable-core-overrides}))
                      bindings (merge {'user (assoc bindings :obj utils/user-ns)}))
-        _ (init-env! env aliases namespaces classes raw-classes imports
+        loaded-libs (init-env! env aliases namespaces classes raw-classes imports
                      load-fn #?(:cljs async-load-fn) #?(:cljs js-libs) ns-aliases)
         world-root (when (= :forkable runtime-mode) (world/new-world))
         ctx (assoc (->ctx {} env features readers (or allow deny)
@@ -321,7 +344,8 @@
                    :sci.impl/lineage (when world-root (atom nil))
                    :sci.impl/primary? (when world-root true)
                    #?@(:clj [:main-thread-id (.getId (Thread/currentThread))]))]
-    (register-vars! ctx)
+    (install-fork-fns! ctx fork-fns)
+    (register-vars! ctx loaded-libs)
     ctx))
 
 (defn merge-opts [ctx opts]
@@ -340,6 +364,7 @@
                 deftype-fn
                 runtime-mode
                 fork-fn
+                fork-fns
                 #?(:cljs async-load-fn)
                 #?(:cljs js-libs)
                 ns-aliases]
@@ -358,14 +383,16 @@
         classes (normalize-classes raw-classes)
         namespaces (cond-> namespaces
                      bindings (merge {'user (assoc bindings :obj utils/user-ns)}))
-        _ (init-env! !env aliases namespaces classes raw-classes imports load-fn #?(:cljs async-load-fn) #?(:cljs js-libs) ns-aliases)
+        ;; the copiers before the mappings make the Vars reachable
+        _ (install-fork-fns! ctx fork-fns)
+        loaded-libs (init-env! !env aliases namespaces classes raw-classes imports load-fn #?(:cljs async-load-fn) #?(:cljs js-libs) ns-aliases)
         interrupt-fn (if (contains? opts :interrupt-fn) (:interrupt-fn opts) (:interrupt-fn ctx))
         unrestricted (if (contains? opts :unrestricted) (:unrestricted opts) (:unrestricted ctx))
         fork-fn (if (contains? opts :fork-fn) fork-fn (:fork-fn ctx))
         ctx (assoc (->ctx {} !env features readers (or (:check-permissions ctx) allow deny)
                           :interrupt-fn interrupt-fn)
-                   :allow (when allow (process-permissions (:allow ctx) allow))
-                   :deny (when deny (process-permissions (:deny ctx) deny))
+                   :allow (if allow (process-permissions (:allow ctx) allow) (:allow ctx))
+                   :deny (if deny (process-permissions (:deny ctx) deny) (:deny ctx))
                    :reify-fn reify-fn
                    :deftype-fn deftype-fn
                    :unrestricted unrestricted
@@ -376,5 +403,5 @@
                    :sci.impl/lineage (:sci.impl/lineage ctx)
                    :sci.impl/primary? (:sci.impl/primary? ctx)
                    :main-thread-id (:main-thread-id ctx))]
-    (register-vars! ctx)
+    (register-vars! ctx loaded-libs)
     ctx))

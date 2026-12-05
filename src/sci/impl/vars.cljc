@@ -25,12 +25,14 @@
 
 (macros/deftime
   (defmacro with-writeable-namespace
-    [the-ns-object ns-meta & body]
-    `(let [m# ~ns-meta]
-       (if (or (:unrestricted sci.ctx-store/*ctx*) (not (:sci/built-in m#)))
+    [the-ns-object _ns-meta & body]
+    ;; the namespace's trusted flag (`sci.impl.world/IBuiltIn`), never its
+    ;; metadata
+    `(let [ns-obj# ~the-ns-object]
+       (if (or (:unrestricted sci.ctx-store/*ctx*)
+               (not (sci.impl.world/-built-in? ns-obj#)))
          (do ~@body)
-         (let [ns-obj# ~the-ns-object
-               name# (t/getName ns-obj#)]
+         (let [name# (t/getName ns-obj#)]
            (throw (ex-info (str "Built-in namespace " name# " is read-only.")
                            {:ns ns-obj#})))))))
 
@@ -246,6 +248,27 @@
       (execution/refresh-active-bindings! state)
       new-frame)))
 
+(defn push-thread-binding
+  "Binds var* to val* in a new frame of the current binding scope.
+  var* must be dynamic and thread-bound."
+  [var* val*]
+  (let [state #?(:clj (.get ^ThreadLocal execution/current)
+                 :default (execution/current-state))
+        ^Frame frame (or (execution/binding-frame state) top-frame)
+        scope (execution/binding-scope state)
+        scopes (execution/scope-bindings state)
+        prior-bindings (get scopes scope)
+        bmap (assoc (or prior-bindings {})
+                    var* (TBox. #?(:cljd nil
+                                   :clj (Thread/currentThread)
+                                   :cljs nil) val*))]
+    #?(:cljs (bump-var-epoch!))
+    (let [new-frame (Frame. bmap frame scope prior-bindings)]
+      (execution/set-binding-frame! state new-frame)
+      (execution/set-scope-bindings! state (assoc scopes scope bmap))
+      (execution/refresh-active-bindings! state)
+      new-frame)))
+
 (defn pop-thread-bindings []
   #?(:cljs (bump-var-epoch!))
   ;; type hint needed to satisfy CLJS compiler / shadow
@@ -287,27 +310,52 @@
        :cljs (.get bmap sci-var))))
 
 (defn- binding-frame-fn [frame ctx f]
-  (let [invoke (fn [args]
-                 (let [previous (get-thread-binding-frame)]
-                   (try
-                     (reset-thread-binding-frame frame)
-                     (if (:sci.impl/world ctx)
+  (if (:sci.impl/world ctx)
+    (let [invoke (fn [args]
+                   (let [previous (get-thread-binding-frame)]
+                     (try
+                       (reset-thread-binding-frame frame)
                        (store/with-ctx ctx
                          (world/with-active-world ctx #(apply f args)))
-                       (apply f args))
-                     (finally
-                       (reset-thread-binding-frame previous)))))]
+                       (finally
+                         (reset-thread-binding-frame previous)))))]
+      (fn
+        ([] (invoke nil))
+        ([x] (invoke [x]))
+        ([x y] (invoke [x y]))
+        ([x y z] (invoke [x y z]))
+        ([x y z & args] (invoke (list* x y z args)))))
     (fn
       ([]
-       (invoke nil))
+       (let [previous (get-thread-binding-frame)]
+         (try
+           (reset-thread-binding-frame frame)
+           (f)
+           (finally (reset-thread-binding-frame previous)))))
       ([x]
-       (invoke [x]))
+       (let [previous (get-thread-binding-frame)]
+         (try
+           (reset-thread-binding-frame frame)
+           (f x)
+           (finally (reset-thread-binding-frame previous)))))
       ([x y]
-       (invoke [x y]))
+       (let [previous (get-thread-binding-frame)]
+         (try
+           (reset-thread-binding-frame frame)
+           (f x y)
+           (finally (reset-thread-binding-frame previous)))))
       ([x y z]
-       (invoke [x y z]))
+       (let [previous (get-thread-binding-frame)]
+         (try
+           (reset-thread-binding-frame frame)
+           (f x y z)
+           (finally (reset-thread-binding-frame previous)))))
       ([x y z & args]
-       (invoke (list* x y z args))))))
+       (let [previous (get-thread-binding-frame)]
+         (try
+           (reset-thread-binding-frame frame)
+           (apply f x y z args)
+           (finally (reset-thread-binding-frame previous))))))))
 
 (defn continuation-context-fn
   "Wrap `f` so every invocation restores a captured continuation context."
@@ -316,11 +364,33 @@
                     (.-ctx continuation-context)
                     f))
 
+(defn- reset-standard-conveyor-frame! [^Frame frame]
+  (let [state #?(:cljd (execution/current-state)
+                 :clj (.get ^ThreadLocal execution/current)
+                 :cljs (execution/current-state))]
+    (if (and (nil? (.-scope frame))
+             (nil? (execution/binding-scope state)))
+      (let [bindings (.-bindings frame)]
+        (execution/set-binding-frame! state frame)
+        (execution/set-scope-bindings! state {nil bindings})
+        (execution/set-active-bindings! state bindings))
+      (reset-thread-binding-frame frame))))
+
 (defn binding-conveyor-fn
   "Convey the current binding values to an independent task. The shallow
   frame deliberately cannot pop scopes owned by the submitting execution."
   [f]
-  (binding-frame-fn (clone-thread-binding-frame) store/*ctx* f))
+  (let [frame (clone-thread-binding-frame)]
+    (if (:sci.impl/world store/*ctx*)
+      (binding-frame-fn frame store/*ctx* f)
+      (fn
+        ([] (reset-standard-conveyor-frame! frame) (f))
+        ([x] (reset-standard-conveyor-frame! frame) (f x))
+        ([x y] (reset-standard-conveyor-frame! frame) (f x y))
+        ([x y z] (reset-standard-conveyor-frame! frame) (f x y z))
+        ([x y z & args]
+         (reset-standard-conveyor-frame! frame)
+         (apply f x y z args))))))
 
 (defn binding-continuation-fn
   "Convey the persistent binding frame chain to a continuation of the current
@@ -425,18 +495,81 @@
 (defn built-in-var? [var-meta]
   (:sci/built-in var-meta))
 
+(defn meta-write-source
+  "The provenance of a metadata write made now, for `:sci/built-in`
+   (`sci.impl.world/IBuiltIn`): `:host` when no SCI context is bound (host
+   code; interpreted code always runs with its context bound, a host
+   function it calls too), `:unrestricted` for an `:unrestricted` context's
+   evaluation, else nil (untrusted). The host API (`sci/alter-var-meta!`,
+   `sci/reset-var-meta!`) passes `:host`."
+  []
+  (let [ctx store/*ctx*]
+    (cond (nil? ctx) :host
+          (:unrestricted ctx) :unrestricted)))
+
+(defn evaluation-built-in
+  "The trusted built-in flag of a Var or namespace an evaluation creates
+   with metadata `m` (`intern`, `ns`): only a trusted source sets it."
+  [m]
+  (boolean (and (meta-write-source) (:sci/built-in m))))
+
+(defn flag-meta
+  "`m` with `:sci/built-in` as the trusted flag `built-in?` says: what a
+   metadata read reports (in every world, also one whose metadata predates
+   the flag) and what a write stores."
+  [m built-in?]
+  (if (= (boolean (:sci/built-in m)) (boolean built-in?))
+    m
+    (if built-in?
+      (assoc m :sci/built-in true)
+      (dissoc m :sci/built-in))))
+
+(defn- built-in-after
+  "The flag of `x` after a write of `m` from `source`. Any trusted source
+   may set it (more protection). Only host code may clear it: the flag
+   belongs to the object, shared by every context holding it, so an
+   `:unrestricted` evaluation must not unprotect it for other contexts.
+   Untrusted writes change nothing."
+  [x m source]
+  (let [now (world/-built-in? x)
+        wanted (boolean (:sci/built-in m))]
+    (cond (= now wanted) now
+          wanted (if source true now)
+          :else (if (= :host source) false now))))
+
+(defn meta-to-write
+  "The metadata a write of `m` from `source` to Var or namespace `x`
+   stores: `m` with `:sci/built-in` as the flag will be after the write
+   (`built-in-after`), so metadata and flag stay consistent."
+  [x m source]
+  (flag-meta m (built-in-after x m source)))
+
+(defn meta-fn
+  "`alter-meta!`'s `f` for Var or namespace `x`: it sees the metadata as a
+   read reports it, and its result is written as `meta-to-write` says."
+  [x f source]
+  (fn [old & args]
+    (meta-to-write x (apply f (flag-meta old (world/-built-in? x)) args) source)))
+
+(defn commit-built-in!
+  "After a write of `m` (from `meta-to-write`) to Var or namespace `x`: the
+   flag takes the written value. Returns `m`."
+  [x m source]
+  (when source
+    (world/-set-built-in! x (:sci/built-in m)))
+  m)
+
 (macros/deftime
   (defmacro with-writeable-var
     [the-var var-meta & body]
-    `(let [vm# ~var-meta]
-       (if (or (:unrestricted sci.ctx-store/*ctx*) (not (:sci/built-in vm#)))
+    ;; the Var's trusted flag (`sci.impl.world/IBuiltIn`), never its metadata
+    `(let [the-var# ~the-var]
+       (if (or (:unrestricted sci.ctx-store/*ctx*)
+               (not (sci.impl.world/-built-in? the-var#)))
          (do ~@body)
-         (let [the-var# ~the-var
-               ns# (:ns vm#)
-               ns-name# (t/getName ns#)
-               name# (t/getName the-var#)]
-           (throw (ex-info (str "Built-in var #'" ns-name# "/" name# " is read-only.")
-                           {:var ~the-var})))))))
+         ;; the Var's own name: a shipped Var's metadata may lack :ns
+         (throw (ex-info (str "Built-in var " the-var# " is read-only.")
+                         {:var the-var#}))))))
 
 (defn var-get [v]
   (deref v))

@@ -1,18 +1,11 @@
 <img src="logo/logo-300dpi.png" width="100px">
 
-[![CircleCI](https://circleci.com/gh/replikativ/sci/tree/master.svg?style=shield)](https://circleci.com/gh/replikativ/sci/tree/master)
-[![Clojars Project](https://img.shields.io/clojars/v/org.replikativ/sci.svg)](https://clojars.org/org.replikativ/sci)
+[![CircleCI](https://circleci.com/gh/babashka/sci/tree/master.svg?style=shield)](https://circleci.com/gh/babashka/sci/tree/master)
+[![Clojars Project](https://img.shields.io/clojars/v/org.babashka/sci.svg)](https://clojars.org/org.babashka/sci)
 [![Financial Contributors on Open Collective](https://opencollective.com/babashka/all/badge.svg?label=financial+contributors)](https://opencollective.com/babashka)
 [![project chat](https://img.shields.io/badge/slack-join_chat-brightgreen.svg)](https://app.slack.com/client/T03RZGPFR/C015LCR9MHD)
 
 **Small Clojure Interpreter**
-
-> This is the replikativ compatibility distribution of SCI. It preserves the
-> `sci.*` namespaces and upstream API while adding forkable interpreter worlds,
-> explicit host-resource fork policies, and continuation-context retargeting.
-> The changes remain proposed upstream; this coordinate gives downstream
-> replikativ libraries a stable Maven dependency in the meantime. Do not put
-> `org.replikativ/sci` and `org.babashka/sci` on the same classpath.
 
 <blockquote class="twitter-tweet" data-lang="en">
     <p lang="en" dir="ltr">I want a limited dialect of Clojure for a single-purpose, scripted application. SCI will fit nicely.</p>
@@ -104,7 +97,7 @@ Use as a dependency:
 [![Clojars Project](https://img.shields.io/clojars/v/org.replikativ/sci.svg)](https://clojars.org/org.replikativ/sci)
 
 ```clojure
-org.replikativ/sci {:mvn/version "0.15.59-replikativ.2"}
+org.replikativ/sci {:mvn/version "0.15.59-replikativ.5"}
 ```
 
 ## Usage
@@ -647,8 +640,8 @@ facilities not owned by SCI such as Java objects, remain shared.
 
 Runtime state is stored in dense lineage-local slots. A fork copies those
 slots, favoring the expected case where ordinary reads and writes are much
-more frequent than forks. On the JVM a fork waits for active forms in its
-source world, so the copied state is a quiescent snapshot.
+more frequent than forks. A fork never waits for active evaluations; it copies
+a consistent cut between individual writes of its source world.
 
 See [Forkable SCI worlds](doc/forking.md) for the lifecycle, semantic boundary,
 and current limitations of this experimental model.
@@ -733,6 +726,62 @@ certain number of iterations, check `Thread/interrupted`, etc.
 
 See [doc/interrupt.md](doc/interrupt.md) for full documentation.
 
+### Sandboxing on a JavaScript host is unsafe
+
+SCI sandboxing on a JS host like Node.js should be considered unsafe. A handful
+of `clojure.core` functions that are enabled by default can read or write any
+property of a JS value: `aget`, `aset`, `unchecked-get`, `unchecked-set` and
+`type`. Using these you can get to the `Function` constructor and evaluate any
+JavaScript. `js/...` globals and dot interop like `(.-constructor x)` are
+blocked in a default context, but these functions are not. They are essential
+for CLJS programs and changing them would break existing programs.
+
+On Node.js such a function has access to `process`:
+
+``` clojure
+(let [F (aget (aget "x" "constructor") "constructor")]
+  ((F "return process.version")))
+;;=> "v22.11.0"
+```
+
+The best way to sandbox an environment is on the host level. In Node.js you can
+limit evaluation of arbitrary code with this option:
+
+``` bash
+NODE_OPTIONS=--disallow-code-generation-from-strings node your-app.js
+```
+
+This makes `new Function(...)` and `eval(...)` throw. The flag must be set at
+startup. Setting it later with `v8.setFlagsFromString` has no effect. SCI keeps
+working with this flag, but without [JIT](#jit-compilation-in-clojurescript).
+
+In the browser, a Content Security Policy without `'unsafe-eval'` has the same
+effect.
+
+On top of that, you can remove the functions from the context:
+
+``` clojure
+(sci/init {:namespaces {'clojure.core {'aget nil
+                                       'aset nil
+                                       'unchecked-get nil
+                                       'unchecked-set nil
+                                       'type nil}}})
+```
+
+Macros that rely on these functions break when you override them with `nil`.
+E.g. `amap` breaks when you remove `aget`.
+
+You can also change them to alternative behaviors. E.g. you could change `aget`,
+`aset`, `unchecked-get` and `unchecked-set` to functions that only accept a
+numeric index, and `type` to a function that throws when it would return
+`Function`. Checking that the first argument is an array is not enough:
+`(aget arr "constructor")` still reaches `Array`.
+
+Neither of the above limits CPU or memory. Use
+[`:interrupt-fn`](#bounding-execution-with-interrupt-fn) to bound execution, or
+run untrusted code in a separate process with a timeout and a memory limit,
+e.g. with `--max-old-space-size`.
+
 ## REPL
 
 Implementing a REPL can be done using the following functions:
@@ -755,8 +804,7 @@ For general information about Clojure and GraalVM, check out
 
 ### Clojure version
 
-To build native images with GraalVM it is recommended to use Clojure `1.10.3` or
-later.
+SCI requires Clojure `1.11.1` or later.
 
 <!-- ## Use from JavaScript -->
 

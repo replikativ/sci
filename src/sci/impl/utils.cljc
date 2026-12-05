@@ -72,6 +72,16 @@
 
 (def ^:dynamic *in-try* false)
 
+#?(:cljd nil
+   :clj (def ^ThreadLocal in-try-cell
+          (ThreadLocal/withInitial
+           (reify java.util.function.Supplier
+             (get [_] (doto (object-array 1) (aset 0 false)))))))
+
+#?(:cljd nil
+   :clj (defn current-in-try []
+          (aget ^objects (.get in-try-cell) 0)))
+
 #?(:clj
    (def recorded-callstacks
      "Maps exceptions to their SCI callstacks."
@@ -135,7 +145,7 @@
    (rethrow-with-location-of-node ctx (:bindings ctx) e raw-node))
   ([ctx _bindings #?(:cljd e :clj ^Throwable e :cljs e) raw-node]
    (if (let [in-try #?(:cljd *in-try*
-                       :clj (or *in-try*
+                       :clj (or (current-in-try)
                                 (not= (:main-thread-id ctx)
                                       (.getId (Thread/currentThread))))
                        :cljs *in-try*)]
@@ -155,7 +165,7 @@
            st (or (when-let [st (:sci.impl/callstack d)]
                     st)
                   (volatile! '()))]
-       #?(:clj (when (and (kw-identical? *in-try* :sci/callstack)
+       #?(:clj (when (and (kw-identical? (current-in-try) :sci/callstack)
                           (not (:sci.impl/callstack d)))
                  ;; Preserve the callstack without wrapping the exception.
                  (let [rst (or (.get ^java.util.Map recorded-callstacks e)
@@ -229,6 +239,21 @@
                     :clj (Object.)
                     :cljs (js/Object.)))
 
+(defn check-namespace-writable!
+  "Refuse adding, removing or reloading names of namespace `ns-sym` when the
+  host marked it read-only: `:sci/built-in` in the metadata its namespace
+  object was created with (`(sci/create-ns 'lib {:sci/built-in true})` as the
+  `:obj` of its `:namespaces` / `add-namespace!` map). That trusted flag
+  (`sci.impl.world/IBuiltIn`) decides, never the current metadata.
+  Unrestricted contexts may."
+  [ctx env ns-sym]
+  (when-not (:unrestricted ctx)
+    (when-let [ns-obj (get-in env [:namespaces ns-sym :obj])]
+      (when (world/-built-in? ns-obj)
+        (throw (ex-info (str "Built-in namespace " ns-sym " is read-only.")
+                        {:type :sci/error :namespace ns-sym})))))
+  nil)
+
 (defn namespace-object
   "Fetches namespaces from env if it exists. Else, if `create?`,
   produces one regardless of the existince of the namespace in env and
@@ -238,7 +263,12 @@
         ns-map (get-in env* [:namespaces ns-sym])
         ns-obj (or (:obj ns-map)
                    (when (or ns-map create?)
-                     (let [ns-obj (lang/->Namespace ns-sym attr-map)]
+                     (let [b (vars/evaluation-built-in attr-map)
+                           attr-map (vars/flag-meta attr-map b)
+                           ns-obj (lang/->Namespace ns-sym attr-map b)]
+                       ;; Slot first: the mapping makes the namespace
+                       ;; reachable (also to a fork).
+                       (world/register-namespace! ns-obj attr-map)
                        (swap! env assoc-in [:namespaces ns-sym :obj] ns-obj)
                        ns-obj)))]
     (when ns-obj
@@ -272,7 +302,16 @@
   (let [env (:env ctx)
         attr-map (merge (meta ns-sym) attr-map)
         ns-obj (namespace-object env ns-sym true attr-map)]
-    (when set-meta? (reset-meta!* ns-obj attr-map))
+    ;; the `ns` form's metadata is evaluation's: on CLJS `reset-meta!*`
+    ;; writes the namespace's field directly, so it is made to report the
+    ;; trusted flag here
+    (when set-meta?
+      #?(:cljs (let [source (vars/meta-write-source)]
+                 (vars/commit-built-in!
+                  ns-obj
+                  (reset-meta!* ns-obj (vars/meta-to-write ns-obj attr-map source))
+                  source))
+         :default (reset-meta!* ns-obj attr-map)))
     (t/setVal current-ns ns-obj)))
 
 ;; identity keeps the cljd Volatile type parameter dynamic instead of Null
@@ -297,7 +336,7 @@
 (def ana-macros
   '#{do if and or fn fn* def defn
      lazy-seq try defmacro
-     expand-dot* expand-constructor new . import in-ns ns var
+     expand-dot* expand-constructor new . #?@(:clj [] :default [import]) in-ns ns var
      set! resolve})
 
 (defn maybe-destructured
@@ -347,12 +386,13 @@
    (dynamic-var name init-val (meta name)))
   ([name init-val meta]
    (let [meta (assoc meta :dynamic true :name (unqualify-symbol name))]
-     (lang/->Var init-val name meta false false nil (:ns meta) false))))
+     (lang/->Var init-val name meta false false nil (:ns meta) false
+                 (boolean (:sci/built-in meta))))))
 
 ;; foundational namespaces
-(def user-ns (lang/->Namespace 'user nil))
+(def user-ns (lang/->Namespace 'user nil false))
 
-(def clojure-core-ns (lang/->Namespace 'clojure.core nil))
+(def clojure-core-ns (lang/->Namespace 'clojure.core nil false))
 
 (def current-file
   (dynamic-var '*file* nil
@@ -369,16 +409,37 @@
     (if (symbol? curr-ns) curr-ns (t/getName curr-ns))))
 
 (defn new-var
-  "Returns a new sci var."
+  "Returns a new sci var. Its trusted built-in flag (`sci.impl.world/IBuiltIn`)
+  is `built-in`, by default `:sci/built-in` of `meta`: SCI's own tables. A
+  Var evaluation creates passes `vars/evaluation-built-in`."
   ([name] (doto (new-var name nil nil)
             (vars/unbind)))
   ([name init-val] (new-var name init-val (meta name)))
   ([name init-val meta]
+   (new-var name init-val meta (boolean (:sci/built-in meta))))
+  ([name init-val meta built-in]
    (let [meta (assoc meta :name (unqualify-symbol name))]
-     (lang/->Var init-val name meta false nil nil (:ns meta) false))))
+     (lang/->Var init-val name meta false nil nil (:ns meta) false
+                 (boolean built-in)))))
 
 (defn var? [x]
   (instance? #?(:cljd lang/Var :clj sci.lang.Var :cljs sci.lang.Var) x))
+
+(defn permitted?
+  "Returns true if the :allow and :deny options in ctx permit sym.
+  v is the value sym resolves to, or nil if absent.
+  :deny also applies to the qualified name of var v."
+  [ctx sym v]
+  (let [check-sym (strip-core-ns sym)
+        allow (:allow ctx)
+        deny (:deny ctx)]
+    (and (or (not allow)
+             (and (var? v) (not (world/-built-in? v)))
+             (contains? allow check-sym))
+         (or (not deny)
+             (and (not (contains? deny check-sym))
+                  (not (and (var? v)
+                            (contains? deny (strip-core-ns (vars/toSymbol v))))))))))
 
 (defn namespace? [x]
   (instance? #?(:cljd lang/Namespace
@@ -388,6 +449,36 @@
 (defn sci-type? [x]
   (instance? #?(:cljd lang/Type :clj sci.lang.Type :cljs sci.lang.Type) x))
 
+(defn sci-internal-object?
+  "SCI's own runtime objects (Var, namespace, Type), whose host members
+   include unchecked engine mutators: interop must not reach them."
+  [x]
+  (or (var? x) (namespace? x) (sci-type? x)))
+
+#?(:cljs
+   (defn- internal-constructor? [x]
+     (or (identical? x lang/Var)
+         (identical? x lang/Namespace)
+         (identical? x lang/Type))))
+
+#?(:cljs
+   (defn check-internal-member!
+     "CLJS interop on a SCI runtime object or its constructor (whose
+      prototype holds the engine's methods): only `toString` (JS has no
+      reflection to restrict, so the object itself is checked)."
+     [obj member-name]
+     (when (and (or (sci-internal-object? obj) (internal-constructor? obj))
+                (not= "toString" member-name))
+       (throw (js/Error. (str "Member " member-name
+                              " of a SCI internal object not allowed!"))))))
+
+#?(:cljs
+   (defn check-internal-constructor!
+     "SCI's runtime types take engine state as constructor arguments."
+     [constructor]
+     (when (internal-constructor? constructor)
+       (throw (js/Error. "Constructor of a SCI internal type not allowed!")))))
+
 (defmacro dotimes+ [n body]
   `(do (dotimes [i# ~(dec n)]
          ~body)
@@ -395,7 +486,7 @@
 
 ;; derived from (keys (. clojure.lang.Compiler specials))
 ;; (& monitor-exit case* try reify* finally loop* do letfn* if clojure.core/import* new deftype* let* fn* recur set! . var quote catch throw monitor-enter def)
-(def special-syms '#{try finally do if new recur quote throw def . var set! let* loop* case* deftype*})
+(def special-syms '#{try finally do if new recur quote throw def . var set! let* loop* case* deftype* clojure.core/import*})
 
 #?(:cljd nil
    :clj (def warn-on-reflection-var

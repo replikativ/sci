@@ -6,6 +6,7 @@
             #?(:cljd [sci.impl.multimethods :as mm])
             [sci.impl.types :as types]
             [sci.impl.utils :as utils]
+            [sci.impl.world :as world]
             [sci.lang :as lang]))
 
 #?(:cljd nil :clj (set! *warn-on-reflection* true))
@@ -26,7 +27,7 @@
                                (str (types/type-impl this) "@"
                                     (.toRadixString (hash this) 16)))})))
    :default
-   (do (defmulti to-string types/type-impl)
+   (do (defmulti to-string #?(:clj types/type-method-dispatch :cljs types/type-impl))
        (defmethod to-string :default [this]
          (let [t (types/type-impl this)]
            (str t "@"
@@ -238,44 +239,46 @@
 
      Object
      (toString [this]
-       (to-string this))
+       (types/type-call to-string :sci.impl.records/toString type this))
 
      SciPrintMethod
      (-sci-print-method [this w]
-       (if-let [rv type-meta]
-         (let [m (meta rv)]
-           (if-let [pm (:sci.impl/print-method m)]
-             (pm this w)
-             (.write ^java.io.Writer w ^String (clojure-str this))))
-         (.write ^java.io.Writer w ^String (clojure-str this))))
+       ;; straight to the writer; a home already retired prints the fields
+       (world/print-to
+        type w
+        (fn [^java.io.Writer sw]
+          (if-let [pm (world/instance-print-method type-meta)]
+            (pm this sw)
+            (.write sw ^String (clojure-str this))))
+        #(clojure-str this)))
 
      sci.impl.types/SciTypeInstance
      (-get-type [_]
        type)
 
      clojure.lang.IFn
-     (invoke [this] (types/sci-invoke this))
-     (invoke [this a] (types/sci-invoke this a))
-     (invoke [this a b] (types/sci-invoke this a b))
-     (invoke [this a b c] (types/sci-invoke this a b c))
-     (invoke [this a b c d] (types/sci-invoke this a b c d))
-     (invoke [this a b c d e] (types/sci-invoke this a b c d e))
-     (invoke [this a b c d e f] (types/sci-invoke this a b c d e f))
-     (invoke [this a b c d e f g] (types/sci-invoke this a b c d e f g))
-     (invoke [this a b c d e f g h] (types/sci-invoke this a b c d e f g h))
-     (invoke [this a b c d e f g h i] (types/sci-invoke this a b c d e f g h i))
-     (invoke [this a b c d e f g h i j] (types/sci-invoke this a b c d e f g h i j))
-     (invoke [this a b c d e f g h i j k] (types/sci-invoke this a b c d e f g h i j k))
-     (invoke [this a b c d e f g h i j k l] (types/sci-invoke this a b c d e f g h i j k l))
-     (invoke [this a b c d e f g h i j k l m] (types/sci-invoke this a b c d e f g h i j k l m))
-     (invoke [this a b c d e f g h i j k l m n] (types/sci-invoke this a b c d e f g h i j k l m n))
-     (invoke [this a b c d e f g h i j k l m n o] (types/sci-invoke this a b c d e f g h i j k l m n o))
-     (invoke [this a b c d e f g h i j k l m n o p] (types/sci-invoke this a b c d e f g h i j k l m n o p))
-     (invoke [this a b c d e f g h i j k l m n o p q] (types/sci-invoke this a b c d e f g h i j k l m n o p q))
-     (invoke [this a b c d e f g h i j k l m n o p q r] (types/sci-invoke this a b c d e f g h i j k l m n o p q r))
-     (invoke [this a b c d e f g h i j k l m n o p q r s] (types/sci-invoke this a b c d e f g h i j k l m n o p q r s))
-     (invoke [this a b c d e f g h i j k l m n o p q r s t] (types/sci-invoke this a b c d e f g h i j k l m n o p q r s t))
-     (applyTo [this args] (types/sci-apply-to this args))))
+     (invoke [this] (types/type-call types/sci-invoke :clojure.lang/invoke type this))
+     (invoke [this a] (types/type-call types/sci-invoke :clojure.lang/invoke type this a))
+     (invoke [this a b] (types/type-call types/sci-invoke :clojure.lang/invoke type this a b))
+     (invoke [this a b c] (types/type-call types/sci-invoke :clojure.lang/invoke type this a b c))
+     (invoke [this a b c d] (types/type-call types/sci-invoke :clojure.lang/invoke type this a b c d))
+     (invoke [this a b c d e] (types/type-call types/sci-invoke :clojure.lang/invoke type this a b c d e))
+     (invoke [this a b c d e f] (types/type-call types/sci-invoke :clojure.lang/invoke type this a b c d e f))
+     (invoke [this a b c d e f g] (types/type-call types/sci-invoke :clojure.lang/invoke type this a b c d e f g))
+     (invoke [this a b c d e f g h] (types/type-call types/sci-invoke :clojure.lang/invoke type this a b c d e f g h))
+     (invoke [this a b c d e f g h i] (types/type-call types/sci-invoke :clojure.lang/invoke type this a b c d e f g h i))
+     (invoke [this a b c d e f g h i j] (types/type-call types/sci-invoke :clojure.lang/invoke type this a b c d e f g h i j))
+     (invoke [this a b c d e f g h i j k] (types/type-call types/sci-invoke :clojure.lang/invoke type this a b c d e f g h i j k))
+     (invoke [this a b c d e f g h i j k l] (types/type-call types/sci-invoke :clojure.lang/invoke type this a b c d e f g h i j k l))
+     (invoke [this a b c d e f g h i j k l m] (types/type-call types/sci-invoke :clojure.lang/invoke type this a b c d e f g h i j k l m))
+     (invoke [this a b c d e f g h i j k l m n] (types/type-call types/sci-invoke :clojure.lang/invoke type this a b c d e f g h i j k l m n))
+     (invoke [this a b c d e f g h i j k l m n o] (types/type-call types/sci-invoke :clojure.lang/invoke type this a b c d e f g h i j k l m n o))
+     (invoke [this a b c d e f g h i j k l m n o p] (types/type-call types/sci-invoke :clojure.lang/invoke type this a b c d e f g h i j k l m n o p))
+     (invoke [this a b c d e f g h i j k l m n o p q] (types/type-call types/sci-invoke :clojure.lang/invoke type this a b c d e f g h i j k l m n o p q))
+     (invoke [this a b c d e f g h i j k l m n o p q r] (types/type-call types/sci-invoke :clojure.lang/invoke type this a b c d e f g h i j k l m n o p q r))
+     (invoke [this a b c d e f g h i j k l m n o p q r s] (types/type-call types/sci-invoke :clojure.lang/invoke type this a b c d e f g h i j k l m n o p q r s))
+     (invoke [this a b c d e f g h i j k l m n o p q r s t] (types/type-call types/sci-invoke :clojure.lang/invoke type this a b c d e f g h i j k l m n o p q r s t))
+     (applyTo [this args] (types/type-call types/sci-apply-to :clojure.lang/applyTo type this args))))
 
 ;; See https://github.com/clojure/clojurescript/blob/9562ae11422243e0648a12c39e7c990ef3f94260/src/main/clojure/cljs/core.cljc#L1804
 #?(:cljs (declare clone-record* fork-record*))
@@ -375,30 +378,31 @@
        type)
 
      IFn
-     (-invoke [this] (types/sci-invoke this))
-     (-invoke [this a] (types/sci-invoke this a))
-     (-invoke [this a b] (types/sci-invoke this a b))
-     (-invoke [this a b c] (types/sci-invoke this a b c))
-     (-invoke [this a b c d] (types/sci-invoke this a b c d))
-     (-invoke [this a b c d e] (types/sci-invoke this a b c d e))
-     (-invoke [this a b c d e f] (types/sci-invoke this a b c d e f))
-     (-invoke [this a b c d e f g] (types/sci-invoke this a b c d e f g))
-     (-invoke [this a b c d e f g h] (types/sci-invoke this a b c d e f g h))
-     (-invoke [this a b c d e f g h i] (types/sci-invoke this a b c d e f g h i))
-     (-invoke [this a b c d e f g h i j] (types/sci-invoke this a b c d e f g h i j))
-     (-invoke [this a b c d e f g h i j k] (types/sci-invoke this a b c d e f g h i j k))
-     (-invoke [this a b c d e f g h i j k l] (types/sci-invoke this a b c d e f g h i j k l))
-     (-invoke [this a b c d e f g h i j k l m] (types/sci-invoke this a b c d e f g h i j k l m))
-     (-invoke [this a b c d e f g h i j k l m n] (types/sci-invoke this a b c d e f g h i j k l m n))
-     (-invoke [this a b c d e f g h i j k l m n o] (types/sci-invoke this a b c d e f g h i j k l m n o))
-     (-invoke [this a b c d e f g h i j k l m n o p] (types/sci-invoke this a b c d e f g h i j k l m n o p))
-     (-invoke [this a b c d e f g h i j k l m n o p q] (types/sci-invoke this a b c d e f g h i j k l m n o p q))
-     (-invoke [this a b c d e f g h i j k l m n o p q r] (types/sci-invoke this a b c d e f g h i j k l m n o p q r))
-     (-invoke [this a b c d e f g h i j k l m n o p q r s] (types/sci-invoke this a b c d e f g h i j k l m n o p q r s))
-     (-invoke [this a b c d e f g h i j k l m n o p q r s t] (types/sci-invoke this a b c d e f g h i j k l m n o p q r s t))
+     (-invoke [this] (do (world/assert-type-usable! type) (types/sci-invoke this)))
+     (-invoke [this a] (do (world/assert-type-usable! type) (types/sci-invoke this a)))
+     (-invoke [this a b] (do (world/assert-type-usable! type) (types/sci-invoke this a b)))
+     (-invoke [this a b c] (do (world/assert-type-usable! type) (types/sci-invoke this a b c)))
+     (-invoke [this a b c d] (do (world/assert-type-usable! type) (types/sci-invoke this a b c d)))
+     (-invoke [this a b c d e] (do (world/assert-type-usable! type) (types/sci-invoke this a b c d e)))
+     (-invoke [this a b c d e f] (do (world/assert-type-usable! type) (types/sci-invoke this a b c d e f)))
+     (-invoke [this a b c d e f g] (do (world/assert-type-usable! type) (types/sci-invoke this a b c d e f g)))
+     (-invoke [this a b c d e f g h] (do (world/assert-type-usable! type) (types/sci-invoke this a b c d e f g h)))
+     (-invoke [this a b c d e f g h i] (do (world/assert-type-usable! type) (types/sci-invoke this a b c d e f g h i)))
+     (-invoke [this a b c d e f g h i j] (do (world/assert-type-usable! type) (types/sci-invoke this a b c d e f g h i j)))
+     (-invoke [this a b c d e f g h i j k] (do (world/assert-type-usable! type) (types/sci-invoke this a b c d e f g h i j k)))
+     (-invoke [this a b c d e f g h i j k l] (do (world/assert-type-usable! type) (types/sci-invoke this a b c d e f g h i j k l)))
+     (-invoke [this a b c d e f g h i j k l m] (do (world/assert-type-usable! type) (types/sci-invoke this a b c d e f g h i j k l m)))
+     (-invoke [this a b c d e f g h i j k l m n] (do (world/assert-type-usable! type) (types/sci-invoke this a b c d e f g h i j k l m n)))
+     (-invoke [this a b c d e f g h i j k l m n o] (do (world/assert-type-usable! type) (types/sci-invoke this a b c d e f g h i j k l m n o)))
+     (-invoke [this a b c d e f g h i j k l m n o p] (do (world/assert-type-usable! type) (types/sci-invoke this a b c d e f g h i j k l m n o p)))
+     (-invoke [this a b c d e f g h i j k l m n o p q] (do (world/assert-type-usable! type) (types/sci-invoke this a b c d e f g h i j k l m n o p q)))
+     (-invoke [this a b c d e f g h i j k l m n o p q r] (do (world/assert-type-usable! type) (types/sci-invoke this a b c d e f g h i j k l m n o p q r)))
+     (-invoke [this a b c d e f g h i j k l m n o p q r s] (do (world/assert-type-usable! type) (types/sci-invoke this a b c d e f g h i j k l m n o p q r s)))
+     (-invoke [this a b c d e f g h i j k l m n o p q r s t] (do (world/assert-type-usable! type) (types/sci-invoke this a b c d e f g h i j k l m n o p q r s t)))
 
      Object
      (toString [this]
+       (world/assert-type-usable! type)
        (to-string this))))
 
 #?(:clj
@@ -418,9 +422,11 @@
 #?(:cljs
    (defn fork-record* [^SciRecord this]
      (let [type (.-type this)
-           proto (if (instance? lang/Type type)
-                   (:sci.impl/js-prototype (types/getVal type))
-                   (js/Object.getPrototypeOf this))
+           ;; the child's own prototype of the type (its own slot only, never
+           ;; the home's); else keep the construction prototype
+           proto (or (when (instance? lang/Type type)
+                       (:sci.impl/js-prototype (world/own-realization type)))
+                     (js/Object.getPrototypeOf this))
            obj (js/Object.create proto)]
        (.call SciRecord obj
               (.-rec-name this) type (.-basis-fields this)
@@ -433,7 +439,8 @@
            (SciRecord. rec-name type basis-fields type-meta m 0 0))
    :cljs (defn ->record-impl [rec-name type basis-fields type-meta m]
            (if-let [proto (when (instance? lang/Type type)
-                            (:sci.impl/js-prototype (types/getVal type)))]
+                            ;; the definition (a declaration has no prototype)
+                            (:sci.impl/js-prototype (world/-data-for type)))]
              (let [obj (js/Object.create proto)]
                (.call SciRecord obj rec-name type basis-fields type-meta m nil)
                obj)
@@ -459,6 +466,8 @@
         interfaces (mapv first protocol-impls)
         method-counts (mapv #(count (rest %)) protocol-impls)
         methods (mapcat rest protocol-impls)]
+    ;; The expansion is data (no live Type): deftype* analysis allocates the
+    ;; Type; the factories refer to the record by name, as upstream.
     `(do
        (declare ~constructor-fn-sym ~factory-fn-sym ~map-factory-sym)
        (deftype* ~tagged-name ~class-name ~fields
