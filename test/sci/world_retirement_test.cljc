@@ -334,3 +334,28 @@
                                    (ex-info "forged recovery" {:type ::world/fork-cleanup-failed
                                                                :recovery-world (:sci.impl/world parent)})))))))
          (is (= :live (sci/eval-string* parent ":live")))))))
+
+#?(:cljd nil
+   :default
+   (deftest lazy-cache-index-follows-realizations
+     (let [parent (forkable-context {})
+           owners #(set (world/world-cache-owners (:sci.impl/world %)))]
+       (try
+         (sci/eval-string* parent "(def shared (lazy-seq [17])) (first shared)")
+         (let [inherited (owners parent)
+               child (sci/fork parent)]
+           (try
+             (is (seq inherited))
+             (is (= inherited (owners child)))
+             (sci/eval-string* child "(def private-xs (lazy-seq [29])) (first private-xs)")
+             (let [child-owners (owners child)]
+               (is (< (count inherited) (count child-owners)))
+               (is (= inherited (owners parent)) "child-only caches stay out of the parent index")
+               (let [grandchild (sci/fork child)]
+                 (try
+                   (is (= child-owners (owners grandchild)))
+                   (sci/retire! child)
+                   (is (= [17 29] (sci/eval-string* grandchild "[(first shared) (first private-xs)]")))
+                   (finally (sci/retire! grandchild)))))
+             (finally (sci/retire! child))))
+         (finally (sci/retire! parent))))))

@@ -75,7 +75,7 @@
 ;; `in-flight` counts evaluations and host accesses inside the world; a
 ;; retired world is cleared (cells, retained caches) when it drops to zero.
 (deftype DenseWorld [cells-holder registry gate slot-gate publish-gate
-                     persistent? open? retirement in-flight])
+                     persistent? open? retirement in-flight lazy-caches])
 
 (defprotocol IForkableWorldCache
   (-fork-world-cache! [owner source target]
@@ -383,7 +383,8 @@
    (volatile! persistent?)
    (volatile! true)
    (atom nil)
-   #?(:clj (java.util.concurrent.atomic.AtomicLong.) :default (volatile! 0))))
+   #?(:clj (java.util.concurrent.atomic.AtomicLong.) :default (volatile! 0))
+   (delay (new-world-cache-index))))
 
 (defn new-world []
   (dense-world (new-cells 64)
@@ -433,6 +434,40 @@
 
 (declare assert-accessible! record-late-cache-owner!)
 
+(defn- index-owner! [index owner]
+  (when-not index
+    (throw (ex-info "This host has no weak cache-owner support."
+                    {:type ::weak-cache-owners-unavailable})))
+  #?(:clj
+     (locking index (.put ^WeakHashMap index owner true))
+     :cljs
+     (when-not (.has (:by-owner index) owner)
+       (let [ref (js/WeakRef. owner)
+             finalizer (:finalizer index)]
+         (.set (:by-owner index) owner ref)
+         (.add (:refs index) ref)
+         (if finalizer
+           (.register finalizer owner ref ref)
+           ;; Without finalization notifications, incremental registration
+           ;; periodically prunes dead refs. No owner is strongly retained.
+           (when (= 64 (vswap! (:registrations index) inc))
+             (vreset! (:registrations index) 0)
+             (.forEach (:refs index)
+                       (fn [entry]
+                         (when-not (.deref entry)
+                           (.delete (:refs index) entry))))))))
+     :cljd nil))
+
+(defn register-lazy-cache!
+  "The built-in lazy owner has a realization in this world. Register every
+   installation, including the copy into an unpublished fork."
+  [^DenseWorld world owner]
+  (assert-accessible! world)
+  (index-owner! @(.-lazy-caches world) owner)
+  (when-not @(.-open? world)
+    (record-late-cache-owner! world owner))
+  owner)
+
 (defn register-world-cache!
   "Register an identity-based internal owner of fork-local realizations. The
    lineage index retains the owner weakly and does not allocate dense slots.
@@ -448,62 +483,43 @@
                    (satisfies? IForkableWorldCache owner))
       (throw (ex-info "Managed cache owner must support fork and retirement."
                       {:type ::invalid-world-cache-owner})))
-    (let [index (:world-caches @(.-registry world))]
-      (when-not index
-        (throw (ex-info "This host has no weak cache-owner support."
-                        {:type ::weak-cache-owners-unavailable})))
-      #?(:clj
-         (locking index (.put ^WeakHashMap index owner true))
-         :cljs
-         (when-not (.has (:by-owner index) owner)
-           (let [ref (js/WeakRef. owner)
-                 finalizer (:finalizer index)]
-             (.set (:by-owner index) owner ref)
-             (.add (:refs index) ref)
-             (if finalizer
-               (.register finalizer owner ref ref)
-               ;; Without finalization notifications, incremental registration
-               ;; periodically prunes dead refs. No owner is strongly retained.
-               (when (= 64 (vswap! (:registrations index) inc))
-                 (vreset! (:registrations index) 0)
-                 (.forEach (:refs index)
-                           (fn [entry]
-                             (when-not (.deref entry)
-                               (.delete (:refs index) entry))))))))
-         :cljd nil))
-      ;; After registering: a retirement that closed the world earlier may
-      ;; have scanned the owners already; its final clear releases this one.
-      (when-not @(.-open? world)
-        (record-late-cache-owner! world owner)))
+    (index-owner! (:world-caches @(.-registry world)) owner)
+    (when-not @(.-open? world)
+      (record-late-cache-owner! world owner)))
   owner)
 
+(defn- index-owners [index]
+  #?(:clj
+     (if index
+       (locking index (vec (.keySet ^WeakHashMap index)))
+       [])
+     :cljs
+     (if index
+       (let [owners (volatile! [])]
+         (.forEach (:refs index)
+                   (fn [ref]
+                     (if-let [owner (.deref ref)]
+                       (vswap! owners conj owner)
+                       (do (.delete (:refs index) ref)
+                           (when-let [finalizer (:finalizer index)]
+                             (.unregister finalizer ref))))))
+         @owners)
+       [])
+     :cljd []))
+
 (defn world-cache-owners
-  "An eager strong snapshot of currently live cache owners in a lineage.
-   Inspection also removes dead weak entries. Closed worlds retain their
-   registry until cleanup succeeds, so retirement may call this function."
+  "Snapshot the lineage-wide extension hooks and this world's built-in
+   lazy cache owners. Sibling-only realizations need no fork or retire hook."
   ([]
    (if-let [world (or (selected-world) (:sci.impl/world store/*ctx*))]
      (world-cache-owners world)
      []))
   ([^DenseWorld world]
-   (let [index (:world-caches @(.-registry world))]
-     #?(:clj
-        (if index
-          (locking index (vec (.keySet ^WeakHashMap index)))
-          [])
-        :cljs
-        (if index
-          (let [owners (volatile! [])]
-            (.forEach (:refs index)
-                      (fn [ref]
-                        (if-let [owner (.deref ref)]
-                          (vswap! owners conj owner)
-                          (do (.delete (:refs index) ref)
-                              (when-let [finalizer (:finalizer index)]
-                                (.unregister finalizer ref))))))
-            @owners)
-          [])
-        :cljd []))))
+   (let [global (index-owners (:world-caches @(.-registry world)))
+         local (.-lazy-caches world)]
+     (if (realized? local)
+       (into global (index-owners @local))
+       global))))
 
 ;; Worlds an evaluation on this thread was admitted to (`call-admitted`):
 ;; e.g. the forms of one eval-string*, each entering the world separately.

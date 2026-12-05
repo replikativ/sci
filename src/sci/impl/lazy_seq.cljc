@@ -105,7 +105,7 @@
 
      (deftype Owner [home caches lineage projection-source]
        world/IForkableWorldCache
-       (-fork-world-cache! [_ source target]
+       (-fork-world-cache! [owner source target]
          (when-let [^SeqBox source-box (cache-get caches source)]
            ;; Inside the fork's copy section, which excludes realization
            ;; steps (they are slot writes) but not a realization running
@@ -114,6 +114,7 @@
            ;; realized copies as pending (its thunk), one being normalized
            ;; copies its raw value.
            (let [state @(.-state source-box)]
+             (world/register-lazy-cache! target owner)
              (cache-put! caches target
                          (box (if (= :normalizing (:phase state))
                                 {:phase :raw :value (:raw state)}
@@ -154,7 +155,7 @@
           (let [owner (Owner. (weak ctx) #?(:clj (WeakHashMap.) :cljs (js/WeakMap.))
                               (:sci.impl/lineage ctx) projection-source)]
             (cache-put! (.-caches owner) selected (box state))
-            (world/register-world-cache! owner)
+            (world/register-lazy-cache! selected owner)
             owner))))
 
      (declare ->ManagedSeq ->ManagedChunkedSeq)
