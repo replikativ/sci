@@ -236,7 +236,8 @@
 
 ;; Callbacks (Var watches) reached inside a publication run after it ends.
 ;; JVM: per thread [depth deferred-thunks]; elsewhere one state.
-#?(:clj
+#?(:cljd (def ^:private publication-state (volatile! (into-array [0 nil])))
+   :clj
    (def ^:private ^ThreadLocal publication-state
      (ThreadLocal/withInitial
       (reify java.util.function.Supplier
@@ -252,13 +253,13 @@
   "Run `thunk` now, or after the publication this thread is inside ends.
    Used for user callbacks (watches) triggered by a published write."
   [thunk]
-  (let [^objects state (current-publication-state)]
+  (let [#?(:cljd ^List state :default ^objects state) (current-publication-state)]
     (if (pos? (long (aget state 0)))
       (aset state 1 (conj (or (aget state 1) []) thunk))
       (thunk))
     nil))
 
-(defn- run-deferred! [^objects state]
+(defn- run-deferred! [#?(:cljd ^List state :default ^objects state)]
   (let [thunks (aget state 1)]
     (aset state 1 nil)
     (reduce (fn [error thunk]
@@ -271,10 +272,10 @@
   "Run `f` as one publication in `world`: a fork's copy observes all of its
    writes or none. `f` must not run user code; callbacks it triggers through
    `run-after-publication!` run after the publication, in order."
-  [^DenseWorld world f]
+  [#?(:cljd ^DenseWorld? world :default ^DenseWorld world) f]
   (if (nil? world)
     (f)
-    (let [^objects state (current-publication-state)
+    (let [#?(:cljd ^List state :default ^objects state) (current-publication-state)
           depth (aget state 0)
           run #(do (aset state 0 #?(:clj (num (inc (long depth)))
                                     :default (inc depth)))
@@ -523,7 +524,8 @@
 
 ;; Worlds an evaluation on this thread was admitted to (`call-admitted`):
 ;; e.g. the forms of one eval-string*, each entering the world separately.
-#?(:clj
+#?(:cljd (def ^:private admitted (volatile! nil))
+   :clj
    (def ^:private ^ThreadLocal admitted (ThreadLocal.))
    :default
    (def ^:private admitted (volatile! nil)))
@@ -600,7 +602,8 @@
 
 ;; Worlds whose fork callbacks run on this thread. Such a callback can neither
 ;; fork nor retire its source: that would recurse into the same copy.
-#?(:clj
+#?(:cljd (def ^:private copying (volatile! nil))
+   :clj
    (def ^:private ^ThreadLocal copying (ThreadLocal.))
    :default
    (def ^:private copying (volatile! nil)))
@@ -745,7 +748,7 @@
    access, on one cells snapshot."
   [handle fallback slot-key]
   (let [ctx (selected-var-ctx handle)
-        ^ReadWorld active (:sci.impl/read-world ctx)]
+        #?(:cljd ^ReadWorld? active :default ^ReadWorld active) (:sci.impl/read-world ctx)]
     (if (nil? active)
       fallback
       (let [^DenseWorld world (.-world active)
@@ -766,7 +769,7 @@
    the handle's home world if that is another one (refused once retired),
    else `fallback`."
   [handle ^DenseWorld world slot fallback]
-  (let [^ReadWorld home-read (:sci.impl/read-world (-world-home-ctx handle))]
+  (let [#?(:cljd ^ReadWorld? home-read :default ^ReadWorld home-read) (:sci.impl/read-world (-world-home-ctx handle))]
     (if (and home-read (not (identical? world (.-world home-read))))
       (let [^DenseWorld home-world (.-world home-read)]
         (with-world-access
@@ -875,7 +878,7 @@
   "`type-data-of` for a type known to be tracked, with its home's ReadWorld
    (nil when it has no unambiguous home): `sci.lang.Type` calls this with
    the home it holds, the hot path of every type method call."
-  [handle ^ReadWorld home instance-call? fallback]
+  [handle #?(:cljd ^ReadWorld? home :default ^ReadWorld home) instance-call? fallback]
   (do
     (let [active (active-world-state)
           aw (when active (.-world ^ReadWorld active))]
@@ -900,7 +903,7 @@
   (if-not (and (some? t) (-world-tracked? t))
     true
     (let [home-ctx (-world-home-ctx t)
-          ^ReadWorld home (when home-ctx (:sci.impl/read-world home-ctx))]
+          #?(:cljd ^ReadWorld? home :default ^ReadWorld home) (when home-ctx (:sci.impl/read-world home-ctx))]
       (if (or (nil? home) @(.-open? ^DenseWorld (.-world home)))
         true
         (let [active (active-world-state)]
@@ -996,7 +999,7 @@
   "The active world's own realization of `handle`'s data, else `(clone
    fallback)` (`clone` may be nil). Writes nothing."
   [handle fallback clone]
-  (let [^DenseWorld w (current-world)
+  (let [#?(:cljd ^DenseWorld? w :default ^DenseWorld w) (current-world)
         v (if w (cell-value w (:value-slot (descriptor w handle))) absent)]
     (if (identical? absent v)
       (if clone (clone fallback) fallback)

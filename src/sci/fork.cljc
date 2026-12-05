@@ -64,7 +64,8 @@
      (ex-info "This future was still running when its SCI world was forked; its result exists only in the parent world."
               {:type :sci/forked-future})))
 
-#?(:clj
+#?(:cljd nil
+   :clj
    (deftype ForkedFuture []
      ;; The child's realization of a Future still pending or running at the
      ;; cut: completed, not cancelled, and deref throws ex-data

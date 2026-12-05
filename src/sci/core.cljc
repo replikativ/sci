@@ -334,10 +334,12 @@
               (world/alter-var-meta! v current f args
                                      (when (world/primary-world?)
                                        #(sci.lang/-mirror-meta! v %)))
-              (locking v
-                (let [m (apply f current args)]
-                  (sci.lang/-mirror-meta! v m)
-                  m)))
+              (let [update-meta (fn []
+                                  (let [m (apply f current args)]
+                                    (sci.lang/-mirror-meta! v m)
+                                    m))]
+                #?(:clj (locking v (update-meta))
+                   :default (update-meta))))
             :host)))))))
 
 (defn reset-var-meta!
