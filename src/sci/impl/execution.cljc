@@ -17,8 +17,9 @@
    (def current (volatile! (new-state)))
    :clj
    (def ^ThreadLocal current
-     (proxy [ThreadLocal] []
-       (initialValue [] (new-state))))
+     (ThreadLocal/withInitial
+      (reify java.util.function.Supplier
+        (get [_] (new-state)))))
    :cljs
    (def current (volatile! (new-state))))
 

@@ -19,6 +19,7 @@
    [sci.impl.fns :as fns]
    [sci.impl.interop :as interop]
    [sci.impl.load :as load]
+   [sci.impl.lazy-seq :as lazyseq]
    [sci.impl.macros :as macros]
    [sci.impl.records :as records]
    [sci.impl.resolve :as resolve]
@@ -77,7 +78,12 @@
                (when holder (.deref holder))]
            (if (nil? holder)
              (.getDirectRoot v)
-             (.selectRoot v (.get cells slot)))))
+             (let [x (if (< slot (.length cells)) (.get cells slot) world/absent)]
+               (if (identical? x world/absent)
+                 ;; no realization in this world (a related world): the
+                 ;; full read consults the Var's home
+                 (.getDirectRoot v)
+                 (.selectRoot v x))))))
        sci.impl.types/Stack
        (stack [_] nil))))
 
@@ -106,11 +112,12 @@
      :default x))
 
 (defn analyze-children-tail [ctx children]
-  (let [rt (recur-target ctx)
-        non-tail-ctx (without-recur-target ctx)
-        analyzed-children-non-tail (mapv #(analyze non-tail-ctx %) (butlast children))
-        ret-child (analyze (with-recur-target ctx rt) (last children))]
-    (conj analyzed-children-non-tail ret-child)))
+  (let [non-tail-ctx (without-recur-target ctx)]
+    (loop [children (seq children)
+           analyzed []]
+      (if-let [nxt (next children)]
+        (recur nxt (conj analyzed (analyze non-tail-ctx (first children))))
+        (conj analyzed (analyze ctx (first children)))))))
 
 (defn return-do
   [ctx expr children]
@@ -348,28 +355,41 @@
 
 (declare update-parents)
 
+(defn- bind-params [bindings param-names]
+  (let [param-count (count param-names)]
+    (loop [i 0
+           bindings bindings
+           iden->invoke-idx {}]
+      (if (< i param-count)
+        (let [iden (gensym)
+              param-name (nth param-names i)]
+          (recur (inc i)
+                 (assoc (dissoc bindings param-name) param-name iden)
+                 (assoc iden->invoke-idx iden i)))
+        [bindings iden->invoke-idx]))))
+
 (defn expand-fn-args+body [{:keys [fn-expr] :as ctx} [binding-vector & body-exprs] _macro? fn-name fn-id #?(:cljs async? :default _async?)]
   (when-not binding-vector
     (throw-error-with-location "Parameter declaration missing." fn-expr))
   (when-not (vector? binding-vector)
     (throw-error-with-location "Parameter declaration should be a vector" fn-expr))
-  (let [[fixed-args [_ var-arg-name]] (split-with #(not= '& %) binding-vector)
-        fixed-args (vec fixed-args)
-        fixed-arity (count fixed-args)
+  (let [arg-count (count binding-vector)
+        fixed-arity (loop [i 0]
+                      (if (and (< i arg-count)
+                               (not= '& (nth binding-vector i)))
+                        (recur (inc i))
+                        i))
+        var-arg-name (get binding-vector (inc fixed-arity))
+        fixed-args (subvec binding-vector 0 fixed-arity)
         ;; param-names = all simple symbols, no destructuring
         param-names (cond-> fixed-args
                       var-arg-name (conj var-arg-name))
         ctx (assoc ctx :params param-names)
-        param-count (count param-names)
-        param-idens (repeatedly param-count gensym)
-        param-bindings (zipmap param-names param-idens)
-        iden->invoke-idx (zipmap param-idens (range))
-        bindings (apply dissoc (:bindings ctx) param-names)
-        ctx (assoc ctx :bindings (merge bindings param-bindings))
+        [bindings iden->invoke-idx] (bind-params (:bindings ctx) param-names)
+        ctx (assoc ctx :bindings bindings)
         ctx (assoc ctx :iden->invoke-idx iden->invoke-idx)
         ctx (update ctx :parents conj (or var-arg-name fixed-arity))
-        _ (vswap! (:closure-bindings ctx) assoc-in (conj (:parents ctx) :syms) (zipmap param-idens (range)))
-        self-ref-idx (when fn-name (update-parents ctx (:closure-bindings ctx) fn-id))
+        _ (vswap! (:closure-bindings ctx) assoc-in (conj (:parents ctx) :syms) iden->invoke-idx)
         ;; Transform async bodies before analysis
         body-exprs #?(:cljd body-exprs
                       :clj body-exprs
@@ -380,10 +400,11 @@
         #?@(:cljs [this-as-vol (volatile! false)
                    ctx (assoc ctx :this-as this-as-vol)])
         body (return-do (with-recur-target ctx true) fn-expr body-exprs)
-        iden->invoke-idx (get-in @(:closure-bindings ctx) (conj (:parents ctx) :syms))]
+        iden->invoke-idx (get-in @(:closure-bindings ctx) (conj (:parents ctx) :syms))
+        self-ref-idx (when fn-name (get iden->invoke-idx fn-id))]
     (cond-> (->FnBody binding-vector body fixed-arity var-arg-name self-ref-idx iden->invoke-idx)
       var-arg-name
-      (assoc :vararg-idx (get iden->invoke-idx (last param-idens)))
+      (assoc :vararg-idx (get iden->invoke-idx (get bindings var-arg-name)))
       #?@(:cljs [@this-as-vol (assoc :this-as-idx @this-as-vol)]))))
 
 (defn analyzed-fn-meta [ctx m]
@@ -396,24 +417,29 @@
 
 (defn fn-body-maker
   "Returns (fn [ctx enclosed-array]) that makes the fn for one arity body."
-  [fn-body fn-name nsm macro?]
+  [fn-body fn-name nsm macro? forkable?]
   (let [fixed-arity (:fixed-arity fn-body)
         copy-enclosed->invocation (:copy-enclosed->invocation fn-body)
         invoc-size (:invoc-size fn-body)
+        invoc-size (when-not (zero? invoc-size) invoc-size)
         body (:body fn-body)
         vararg-idx (:vararg-idx fn-body)
         #?@(:cljs [this-as-idx (:this-as-idx fn-body)])
         interpreted (fn [ctx enclosed-array]
                       (fns/fun ctx enclosed-array body fn-name macro? fixed-arity copy-enclosed->invocation
-                               body invoc-size nsm vararg-idx #?(:cljs this-as-idx)))]
+                               body invoc-size nsm vararg-idx #?(:cljs this-as-idx) forkable?))]
     #?(:cljs (jit/fn-maker fn-body interpreted)
        :default interpreted)))
 
-(defn single-arity-fn [bindings-fn fn-body fn-name self-ref-in-enclosed-idx self-ref? nsm fn-meta macro?
+(defn single-arity-fn [bindings-fn fn-body fn-name self-ref-in-enclosed-idx self-ref? nsm fn-meta macro? forkable?
                        #?@(:cljs [capture-pairs enclosed-array-cnt])]
-  (let [maker (fn-body-maker fn-body fn-name nsm macro?)
+  (let [maker (fn-body-maker fn-body fn-name nsm macro? forkable?)
         fixed-arity (:fixed-arity fn-body)
         vararg-idx (:vararg-idx fn-body)
+        ;; fun already registers its JVM/Dart result. Metadata creates a new
+        ;; function object; CLJS code generation can bypass fun altogether.
+        register-result? (and forkable?
+                              #?(:cljs true :default (or fn-meta macro?)))
         fn-shape {:variadic (when vararg-idx fixed-arity)
                   :fixed-many? (and (nil? vararg-idx)
                                     (> fixed-arity 20))}
@@ -435,7 +461,9 @@
              (aset #?(:cljd ^List enclosed-array :default ^objects enclosed-array)
                    self-ref-in-enclosed-idx
                    f))
-           (fns/interpreted-fn f fn-shape))
+           (if register-result?
+             (fns/interpreted-fn f fn-shape)
+             f))
          nil)]
     #?(:cljs
        ;; fn-creation ast: the emitter builds the enclosed array from its
@@ -541,15 +569,30 @@
                                           (aset 0 binding-idx)
                                           (aset 1 enclosed-idx)))))
                                   closed-over-idens))]
-            [(fn [#?(:cljd bindings :clj ^objects bindings :cljs ^objects bindings)]
-               (areduce binding->enclosed idx ret #?(:cljd (#/(List/filled dynamic) enclosed-array-cnt nil)
-                                                     :default (object-array enclosed-array-cnt))
-                        (let [#?@(:cljd [idxs] :default [^objects idxs]) (aget binding->enclosed idx)
-                              binding-idx (aget idxs 0)
-                              binding-val (aget bindings binding-idx)
-                              enclosed-idx (aget idxs 1)]
-                          (aset #?(:cljd ^List ret :default ret) enclosed-idx binding-val)
-                          ret)))
+            [#?(:clj
+                (let [n (* 2 (alength binding->enclosed))
+                      ^ints idxs (int-array n)
+                      _ (dotimes [i (alength binding->enclosed)]
+                          (let [^objects pair (aget binding->enclosed i)]
+                            (aset idxs (* 2 i) (int (aget pair 0)))
+                            (aset idxs (inc (* 2 i)) (int (aget pair 1)))))]
+                  (fn [^objects bindings]
+                    (let [^objects ret (object-array enclosed-array-cnt)]
+                      (loop [i 0]
+                        (when (< i n)
+                          (aset ret (aget idxs (unchecked-inc-int i)) (aget bindings (aget idxs i)))
+                          (recur (unchecked-add-int i 2))))
+                      ret)))
+                :default
+                (fn [#?(:cljd bindings :cljs ^objects bindings)]
+                  (areduce binding->enclosed idx ret #?(:cljd (#/(List/filled dynamic) enclosed-array-cnt nil)
+                                                        :default (object-array enclosed-array-cnt))
+                           (let [#?@(:cljd [idxs] :default [^objects idxs]) (aget binding->enclosed idx)
+                                 binding-idx (aget idxs 0)
+                                 binding-val (aget bindings binding-idx)
+                                 enclosed-idx (aget idxs 1)]
+                             (aset #?(:cljd ^List ret :default ret) enclosed-idx binding-val)
+                             ret))))
              enclosed-array-cnt
              #?(:cljs (vec (keep (fn [iden]
                                    (when-let [binding-idx (get iden->invoke-idx iden)]
@@ -571,16 +614,32 @@
                              invoc-size (count iden->invocation-idx)
                              copy-enclosed->invocation
                              (when (pos? (alength #?(:cljd ^List enclosed->invocation :default ^objects enclosed->invocation)))
-                               (fn [#?(:cljd enclosed-array :clj ^objects enclosed-array :cljs ^objects enclosed-array)
-                                    #?(:cljd invoc-array :clj ^objects invoc-array :cljs ^objects invoc-array)]
-                                 (areduce #?(:cljd ^List enclosed->invocation :default ^objects enclosed->invocation) idx ret invoc-array
-                                          (let [#?@(:cljd [idxs] :default [^objects idxs])
-                                                (aget #?(:cljd ^List enclosed->invocation :default ^objects enclosed->invocation) idx)
-                                                enclosed-idx (aget idxs 0)
-                                                enclosed-val (aget #?(:cljd ^List enclosed-array :default ^objects enclosed-array) enclosed-idx)
-                                                invoc-idx (aget idxs 1)]
-                                            (aset #?(:cljd ^List ret :default ^objects ret) invoc-idx enclosed-val)
-                                            ret))))
+                               #?(:clj
+                                  (let [pairs ^objects enclosed->invocation
+                                        n (* 2 (alength pairs))
+                                        ^ints idxs (int-array n)
+                                        _ (dotimes [i (alength pairs)]
+                                            (let [^objects pair (aget pairs i)]
+                                              (aset idxs (* 2 i) (int (aget pair 0)))
+                                              (aset idxs (inc (* 2 i)) (int (aget pair 1)))))]
+                                    (fn [^objects enclosed-array ^objects invoc-array]
+                                      (loop [i 0]
+                                        (when (< i n)
+                                          ;; the -int ops measured faster on the JVM than unchecked-inc and unchecked-add
+                                          (aset invoc-array (aget idxs (unchecked-inc-int i)) (aget enclosed-array (aget idxs i)))
+                                          (recur (unchecked-add-int i 2))))
+                                      invoc-array))
+                                  :default
+                                  (fn [#?(:cljd enclosed-array :cljs ^objects enclosed-array)
+                                       #?(:cljd invoc-array :cljs ^objects invoc-array)]
+                                    (areduce #?(:cljd ^List enclosed->invocation :default ^objects enclosed->invocation) idx ret invoc-array
+                                             (let [#?@(:cljd [idxs] :default [^objects idxs])
+                                                   (aget #?(:cljd ^List enclosed->invocation :default ^objects enclosed->invocation) idx)
+                                                   enclosed-idx (aget idxs 0)
+                                                   enclosed-val (aget #?(:cljd ^List enclosed-array :default ^objects enclosed-array) enclosed-idx)
+                                                   invoc-idx (aget idxs 1)]
+                                               (aset #?(:cljd ^List ret :default ^objects ret) invoc-idx enclosed-val)
+                                               ret)))))
                              body (assoc body
                                          :invoc-size invoc-size
                                          :invocation-self-idx invocation-self-idx
@@ -602,9 +661,10 @@
         single-arity (when (= 1 (count bodies))
                        (first bodies))
         nsm (utils/current-ns-name)
+        forkable? (boolean (:sci.impl/world ctx))
         self-ref-in-enclosed-idx (some-> enclosed-array-cnt dec)
         ret-node (if single-arity
-                   (single-arity-fn bindings-fn single-arity fn-name self-ref-in-enclosed-idx self-ref? nsm fn-meta macro?
+                   (single-arity-fn bindings-fn single-arity fn-name self-ref-in-enclosed-idx self-ref? nsm fn-meta macro? forkable?
                                     #?@(:cljs [capture-pairs enclosed-array-cnt]))
                    (let [fixed-bodies (remove :var-arg-name bodies)
                          variadic-body (first (filter :var-arg-name bodies))
@@ -615,7 +675,7 @@
                          fill-fixed (reduce
                                      (fn [fill fn-body]
                                        (let [arity (:fixed-arity fn-body)
-                                             maker (fn-body-maker fn-body fn-name nsm macro?)]
+                                             maker (fn-body-maker fn-body fn-name nsm macro? forkable?)]
                                          (fn [ctx enclosed-array fixed-fns]
                                            (fill ctx enclosed-array fixed-fns)
                                            (aset #?(:cljd ^List fixed-fns :default ^objects fixed-fns)
@@ -623,7 +683,7 @@
                                      (fn [_ctx _enclosed-array _fixed-fns] nil)
                                      fixed-bodies)
                          variadic-maker (when variadic-body
-                                          (fn-body-maker variadic-body fn-name nsm macro?))
+                                          (fn-body-maker variadic-body fn-name nsm macro? forkable?))
                          variadic-min (when variadic-body (:fixed-arity variadic-body))
                          fn-shape {:variadic variadic-min
                                    :fixed-many? (boolean
@@ -657,7 +717,9 @@
                           (aset #?(:cljd ^List enclosed-array :default ^objects enclosed-array)
                                 self-ref-in-enclosed-idx
                                 f))
-                        (fns/interpreted-fn f fn-shape))
+                        (if forkable?
+                          (fns/interpreted-fn f fn-shape)
+                          f))
                       nil)]
                      #?(:cljs
                         ;; same fn-creation ast as single-arity-fn
@@ -671,7 +733,9 @@
                                         (aset ^objects enclosed-array self-ref-in-enclosed-idx f))
                                       ;; the dispatch fn is not made by fns/fun,
                                       ;; mark it like the interpreted node does
-                                      (fns/interpreted-fn f fn-shape)))
+                                      (if (:sci.impl/world ctx)
+                                        (fns/interpreted-fn f fn-shape)
+                                        f)))
                             capture-pairs enclosed-array-cnt]))
                         :default node)))
         tag (:tag fn-expr-m)
@@ -687,13 +751,16 @@
   (let [parents (:parents ctx)
         new-cb (vswap! closure-bindings
                        (fn [cb]
-                         (update-in cb (conj parents :syms)
-                                    (fn [iden->invoke-idx]
-                                      (if (contains? iden->invoke-idx ob)
-                                        iden->invoke-idx
-                                        (assoc iden->invoke-idx ob (count iden->invoke-idx)))))))
-        closure-idx (get-in new-cb (conj parents :syms ob))]
-    closure-idx))
+                         (let [entry (get-in cb parents)
+                               iden->invoke-idx (:syms entry)]
+                           (if (contains? iden->invoke-idx ob)
+                             cb
+                             (assoc-in
+                              cb parents
+                              (assoc entry :syms
+                                     (assoc iden->invoke-idx
+                                            ob (count iden->invoke-idx))))))))]
+    (get (:syms (get-in new-cb parents)) ob)))
 
 (defn analyze-let*
   [ctx expr destructured-let-bindings exprs]
@@ -758,7 +825,7 @@
            (t/eval body ctx bindings)
            stack)
         1 (let [node0 (nth let-nodes 0)
-                idx0 (nth idxs 0)]
+                idx0 (int (nth idxs 0))]
             (sci.impl.types/->Node
              (let [val0 (t/eval node0 ctx bindings)]
                (aset #?(:cljd ^List bindings :default ^objects bindings) idx0 val0)
@@ -766,8 +833,8 @@
              stack))
         2 (let [node0 (nth let-nodes 0)
                 node1 (nth let-nodes 1)
-                idx0 (nth idxs 0)
-                idx1 (nth idxs 1)]
+                idx0 (int (nth idxs 0))
+                idx1 (int (nth idxs 1))]
             (sci.impl.types/->Node
              (let [val0 (t/eval node0 ctx bindings)]
                (aset #?(:cljd ^List bindings :default ^objects bindings) idx0 val0)
@@ -778,9 +845,9 @@
         3 (let [node0 (nth let-nodes 0)
                 node1 (nth let-nodes 1)
                 node2 (nth let-nodes 2)
-                idx0 (nth idxs 0)
-                idx1 (nth idxs 1)
-                idx2 (nth idxs 2)]
+                idx0 (int (nth idxs 0))
+                idx1 (int (nth idxs 1))
+                idx2 (int (nth idxs 2))]
             (sci.impl.types/->Node
              (let [val0 (t/eval node0 ctx bindings)]
                (aset #?(:cljd ^List bindings :default ^objects bindings) idx0 val0)
@@ -794,10 +861,10 @@
                 node1 (nth let-nodes 1)
                 node2 (nth let-nodes 2)
                 node3 (nth let-nodes 3)
-                idx0 (nth idxs 0)
-                idx1 (nth idxs 1)
-                idx2 (nth idxs 2)
-                idx3 (nth idxs 3)]
+                idx0 (int (nth idxs 0))
+                idx1 (int (nth idxs 1))
+                idx2 (int (nth idxs 2))
+                idx3 (int (nth idxs 3))]
             (sci.impl.types/->Node
              (let [val0 (t/eval node0 ctx bindings)]
                (aset #?(:cljd ^List bindings :default ^objects bindings) idx0 val0)
@@ -814,11 +881,11 @@
                 node2 (nth let-nodes 2)
                 node3 (nth let-nodes 3)
                 node4 (nth let-nodes 4)
-                idx0 (nth idxs 0)
-                idx1 (nth idxs 1)
-                idx2 (nth idxs 2)
-                idx3 (nth idxs 3)
-                idx4 (nth idxs 4)]
+                idx0 (int (nth idxs 0))
+                idx1 (int (nth idxs 1))
+                idx2 (int (nth idxs 2))
+                idx3 (int (nth idxs 3))
+                idx4 (int (nth idxs 4))]
             (sci.impl.types/->Node
              (let [val0 (t/eval node0 ctx bindings)]
                (aset #?(:cljd ^List bindings :default ^objects bindings) idx0 val0)
@@ -849,24 +916,33 @@
                                x " in namespace "
                                cnn)
                           expr)
-                         (if #?(:cljd (get the-current-ns name)
-                                :clj (.get ^java.util.Map the-current-ns name)
-                                :cljs (.get the-current-ns name))
-                           the-current-ns
-                           (assoc the-current-ns name
-                                  (doto (lang/->Var nil name
-                                                    {:name name
-                                                     :ns @utils/current-ns
-                                                     :file @utils/current-file}
-                                                    false
-                                                    false
-                                                    nil
-                                                    @utils/current-ns
-                                                    false)
-                                    (vars/unbind)))))]
-    (swap! env
-           (fn [env]
-             (update env :namespaces assoc cnn the-current-ns))))
+                         the-current-ns)]
+    (when-not #?(:cljd (get the-current-ns name)
+                 :clj (.get ^java.util.Map the-current-ns name)
+                 :cljs (.get the-current-ns name))
+      (try (utils/check-namespace-writable! ctx @env cnn)
+           (catch #?(:cljd Object :clj Exception :cljs :default) e
+             (throw-error-with-location (ex-message e) expr)))
+      ;; The unbound Var's slots are written before the mapping publishes
+      ;; it. Only this name is added: concurrent publications to the same
+      ;; namespace (another def, a deftype) are kept.
+      (let [new-var (doto (lang/->Var nil name
+                                      {:name name
+                                       :ns @utils/current-ns
+                                       :file @utils/current-file}
+                                      false
+                                      false
+                                      nil
+                                      @utils/current-ns
+                                      false
+                                      ;; untrusted: see vars/commit-built-in!
+                                      false)
+                      (vars/unbind))]
+        (swap! env
+               (fn [env]
+                 (if (get-in env [:namespaces cnn name])
+                   env
+                   (assoc-in env [:namespaces cnn name] new-var)))))))
   nil)
 
 (defn analyze-def
@@ -973,12 +1049,27 @@
 
 (defn analyze-lazy-seq
   [ctx expr]
-  (let [body (rest expr)
+  (if (:sci.impl/world ctx)
+    ;; lazy-seq is an analyzer special form, so replacing its public macro
+    ;; alone does not change this path. Use an ordinary interpreted closure
+    ;; so captures and evaluation continue to select the consuming world.
+    (let [thunk (analyze-fn* ctx (with-meta (list* 'fn* [] (rest expr))
+                                  (meta expr)))]
+      ;; The constructor is interpreter machinery, not another capability
+      ;; users must add to :allow when lazy-seq itself is allowed.
+      (sci.impl.types/->Node
+       (lazyseq/lazy-seq* (t/eval thunk ctx bindings))
+       nil))
+    (let [body (rest expr)
         ctx (with-recur-target ctx true) ;; body is analyzed in context of implicit no-arg fn
         ana (return-do ctx expr body)]
     (sci.impl.types/->Node
-     (lazy-seq (t/eval ana ctx bindings))
-     nil)))
+     ;; The host lazy-seq macro marks its closure :once. JVM compilers may
+     ;; clear captured interpreter machinery before a failed call, preventing
+     ;; the native LazySeq from retrying the body on its next consumption.
+     #?(:clj (clojure.lang.LazySeq. (fn [] (t/eval ana ctx bindings)))
+        :default (lazy-seq (t/eval ana ctx bindings)))
+     nil))))
 
 (defn return-if
   [ctx expr]
@@ -1093,10 +1184,11 @@
                             (throw-error-with-location (str "Unable to resolve classname: " ex) ex))))
                       catches)
         sci-error (some :sci-error catches)
+        in-try (or sci-error (when (seq catches) true))
         finally (when finally
                   (analyze ctx (cons 'do (rest finally))))
         node (sci.impl.types/->Node
-              (eval/eval-try ctx bindings body catches finally sci-error)
+              (eval/eval-try ctx bindings body catches finally sci-error in-try)
               stack)]
     ;; hybrid try: body and finally compile, catch dispatch stays
     ;; eval-catches (exception path only). The interrupt-fn masking
@@ -1179,11 +1271,12 @@
                       (when-let [t (interop/resolve-type-hint ctx t)]
                         (do (vreset! has-types? true)
                             (aset arg-types idx t)))))))
-       (with-meta (let [cache (volatile! nil)]
+       (with-meta (let [cache (volatile! nil)
+                        tag-class (:tag-class (meta instance-expr))]
                     (sci.impl.types/->Node
                      (eval/eval-instance-method-invocation
                       ctx bindings instance-expr meth-name meth-name* meth-sym field-access args arg-count
-                      (when @has-types? arg-types) cache)
+                      (when @has-types? arg-types) cache tag-class)
                      stack))
          {::instance-expr instance-expr
           ::method-name method-name
@@ -1559,6 +1652,7 @@
                  (sci.impl.types/->Node
                   (let [obj (t/eval obj ctx bindings)
                         v (t/eval v ctx bindings)]
+                    (utils/check-internal-member! obj (str "set! " prop))
                     ;; set! returns the assigned value, like CLJS
                     (gobj/set obj prop v)
                     v)
@@ -1594,6 +1688,7 @@
                  (sci.impl.types/->Node
                   (let [obj (t/eval obj ctx bindings)
                         v (t/eval v ctx bindings)]
+                    (utils/check-internal-member! obj (str "set! " k))
                     ;; set! returns the assigned value, like CLJS
                     (gobj/set obj k v)
                     v)
@@ -1606,7 +1701,8 @@
 
 (defn return-binding-call
   [ctx expr idx f analyzed-children stack]
-  (let [node (return-call ctx expr f analyzed-children stack
+  (let [idx (int idx)
+        node (return-call ctx expr f analyzed-children stack
                           (fn [_ctx bindings _f]
                             (aget #?(:cljd ^List bindings :default ^objects bindings) idx)))]
     (t/attach-ast node [:call-bind idx analyzed-children stack])))
@@ -1852,6 +1948,49 @@
                              (pop-thread-bindings)
                              :cljs (set! utils/*top-level-location* nil)))))))))
 
+(defn- binding-macro? [f]
+  (and (utils/var? f)
+       (let [m (meta f)]
+         (and (= 'binding (:name m))
+              (identical? utils/clojure-core-ns (:ns m))))))
+
+(defn analyze-binding
+  "Returns a node for a binding form, or nil if a name does not resolve to a dynamic var."
+  [ctx expr]
+  (let [[_ bvec & body] expr]
+    (when (and (vector? bvec) (even? (count bvec)))
+      (let [vars* (mapv (fn [sym]
+                          (when (symbol? sym)
+                            (second (resolve/lookup (assoc ctx :bindings {}) sym false nil true))))
+                        (take-nth 2 bvec))]
+        (when (every? #(and (utils/var? %) (vars/dynamic? %)) vars*)
+          (run! #(vars/setThreadBound % true) vars*)
+          (let [vals (analyze-children (without-recur-target ctx) (take-nth 2 (rest bvec)))
+                body (return-do (without-recur-target ctx :try) expr body)
+                stack (utils/make-stack (meta expr) true)]
+            (if (= 1 (count vars*))
+              (let [v0 (nth vars* 0)
+                    e0 (nth vals 0)]
+                (sci.impl.types/->Node
+                 (do (vars/push-thread-binding v0 (t/eval e0 ctx bindings))
+                     (try (t/eval body ctx bindings)
+                          (catch #?(:cljd Object :clj Throwable :cljs :default) e
+                            (rethrow-with-location-of-node ctx bindings e body))
+                          (finally (vars/pop-thread-bindings))))
+                 stack))
+              (sci.impl.types/->Node
+               (do (vars/push-thread-bindings
+                    (loop [m {} vs (seq vars*) es (seq vals)]
+                      (if vs
+                        (recur (assoc m (first vs) (t/eval (first es) ctx bindings))
+                               (next vs) (next es))
+                        m)))
+                   (try (t/eval body ctx bindings)
+                        (catch #?(:cljd Object :clj Throwable :cljs :default) e
+                          (rethrow-with-location-of-node ctx bindings e body))
+                        (finally (vars/pop-thread-bindings))))
+               stack))))))))
+
 (defn dispatch-special [ctx expr f top-level?]
   (case f
     do (return-do ctx expr (rest expr))
@@ -1871,6 +2010,7 @@
     set! (analyze-set! ctx expr)
     quote (analyze-quote ctx expr)
     import (analyze-import ctx expr)
+    clojure.core/import* (analyze-import ctx (with-meta (list* 'import (map symbol (rest expr))) (meta expr)))
     recur (let [children (analyze-children (without-recur-target ctx) (rest expr))
                 node (return-recur ctx expr children)]
             (t/attach-ast node [:recur children]))
@@ -2008,7 +2148,8 @@
   (with-top-level-loc top-level? m
     (try
       (let [f* (first expr)]
-        (cond (symbol? f*)
+        (cond (or (symbol? f*)
+                  (and (utils/var? f*) (macro? f*)))
               (let [fsym f*
                     ;; in call position Clojure prioritizes special symbols over
                     ;; bindings
@@ -2016,8 +2157,9 @@
                     _ (when (and special-sym
                                  (:check-permissions ctx))
                         (resolve/check-permission! ctx f* [special-sym nil]))
-                    f (or special-sym
-                          (resolve/resolve-symbol ctx f* true))
+                    f (cond special-sym special-sym
+                            (symbol? f*) (resolve/resolve-symbol ctx f* true)
+                            :else f*)
                     f-meta (meta f)
                     eval? (and f-meta (:sci.impl/op f-meta))
                     fast-path (-> f-meta :sci.impl/fast-path)
@@ -2145,7 +2287,10 @@
                       :else
                       (try
                         (if (macro? f)
-                          (let [;; Fix for #603
+                          (or
+                           (when (binding-macro? f)
+                             (analyze-binding ctx expr))
+                           (let [;; Fix for #603
                                 #?@(:cljs [f (if (utils/var? f)
                                                @f
                                                f)
@@ -2172,7 +2317,7 @@
                                                ;; interleaved analysis and eval
                                                (t/->EvalForm v)
                                                :else (analyze ctx v top-level?))]
-                            expanded)
+                            expanded))
                           (let [rest-forms #?(:cljd (desugar-named-args (rest expr))
                                               :default (rest expr))]
                            (if-let [f (:sci.impl/inlined f-meta)]

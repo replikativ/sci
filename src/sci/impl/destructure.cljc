@@ -4,8 +4,8 @@
   (:refer-clojure :exclude [destructure])
   (:require [clojure.string :as str]))
 
-;; destvec* and destmap* track clojure/clojure core.clj at dd006fb9 (2026-07-24),
-;; the commit that added the :all directive. Diff against that when syncing.
+;; destvec* and destmap* track clojure/clojure core.clj at 33fb064d (2026-10-27).
+;; Diff against that when syncing.
 
 (defn- destructure-error [msg]
   (throw #?(:cljs (new js/Error msg)
@@ -19,6 +19,7 @@
 (def ^:private merge-sym 'clojure.core/merge)
 (def ^:private select-keys-sym 'clojure.core/select-keys)
 (def ^:private when-let-sym 'clojure.core/when-let)
+(def ^:private new-object-form #?(:cljs '(clojure.core/js-obj) :cljd '(clojure.core/volatile! nil) :default '(new Object)))
 
 (defn- destvec*
   [pb bvec b val loc]
@@ -61,25 +62,34 @@
 (defn- destmap*
   [pb bvec b v]
   (let [gmap (gensym "map__")
-        gignore (gensym "ignore__")
+        gtemp (gensym "temp__")
         defaults (:or b)
-        defaults-as (:defaults b)
-        _ (when (and defaults-as (not defaults))
-            (destructure-error "Can't specify :defaults without :or"))
         b (dissoc b :defaults)
         select (:select b)
         all (:all b)
-        ;; PATCH: hoist :or defaults only for :defaults/:select/:all, clojure/clojure 208443ae breaks siblings
-        new-or-code (and defaults (or defaults-as select all))
+        excess (:excess b)
+        missing (:missing b)
+        gnotfound (when missing (gensym "notfound__"))
+        gnotfound? (when missing (gensym "notfound?__"))
+        ;; PATCH: hoist :or defaults only for :select/:all, clojure/clojure 208443ae breaks siblings
+        new-or-code (and defaults (or select all))
         gdefaults (when new-or-code (zipmap (keys defaults) (repeatedly #(gensym "default__"))))
         defexpr (fn [k] (if gdefaults (gdefaults k) (defaults k)))
         xf (fn [mk]
              (let [mkns (namespace mk)
                    mkn (name mk)]
-               (cond (str/starts-with? mkn "keys") #(keyword (or mkns (namespace %)) (name %))
-                     (str/starts-with? mkn "syms") #(list 'quote (symbol (or mkns (namespace %)) (name %)))
+               (cond (str/starts-with? mkn "keys") #(keyword (or (namespace %) mkns) (name %))
+                     (str/starts-with? mkn "syms") #(list 'quote (symbol (or (namespace %) mkns) (name %)))
                      (str/starts-with? mkn "strs") str
                      :else (destructure-error (str "Unsupported map directive: " mk)))))
+        xfk (fn [mk]
+              (let [mkns (namespace mk)
+                    mkn (name mk)]
+                (if (and (str/starts-with? mkn "keys") mkns)
+                  #(if (keyword? %)
+                     (keyword (or (namespace %) mkns) (name %))
+                     %)
+                  identity)))
         ret (reduce (fn [ret e]
                       (conj ret (val e) (defaults (key e))))
                     bvec gdefaults)
@@ -92,15 +102,19 @@
                    (if (:as b)
                      (conj ret (:as b) gmap)
                      ret))))
-        bes (dissoc b :as :or :select :all)
+        ret (if missing
+              (conj ret
+                    missing nil
+                    gnotfound new-object-form)
+              ret)
+        bes (dissoc b :as :or :select :all :excess :missing)
         localize (fn [bb] (if #?(:cljd (satisfies? INamed bb)
                                  :clj  (instance? clojure.lang.Named bb)
                                  :cljs (implements? INamed bb))
                             (with-meta (symbol nil (name bb)) (meta bb))
                             bb))
         push1 (fn [ret bb bk req?]
-                (let [getter (if req? req!-sym `get)
-                      local (localize bb)
+                (let [local (localize bb)
                       local-default? (contains? defaults local)
                       key-default? (contains? defaults bk)
                       bv (if (or local-default? key-default?)
@@ -111,39 +125,59 @@
                                (destructure-error
                                 (str "Can't supply default value for required key: " bk))
                                (list `get gmap bk (defexpr (if local-default? local bk)))))
-                           (list getter gmap bk))]
-                  (if (or (keyword? bb) (symbol? bb)) ;(ident? bb)
-                    (-> ret (conj local bv))
-                    (pb ret bb bv))))
+                           (if req?
+                             (if missing
+                               (list `get gmap bk gnotfound)
+                               (list req!-sym gmap bk))
+                             (list `get gmap bk)))
+                      ident? (or (keyword? bb) (symbol? bb))]
+                  (if (and req? missing)
+                    (let [ret
+                          (conj ret
+                                gtemp bv
+                                gnotfound? `(identical? ~gtemp ~gnotfound)
+                                missing `(if ~gnotfound? (assoc ~missing ~bk nil) ~missing)
+                                (if ident? local gtemp) `(when-not ~gnotfound? ~gtemp))]
+                      (if ident? ret (pb ret bb gtemp)))
+                    (if ident?
+                      (-> ret (conj local bv))
+                      (pb ret bb bv)))))
         retsel
-        (loop [ret ret, sel #{}, bes bes, b->k {}, subs nil, suba nil]
+        (loop [ret ret, sel #{}, bes (seq bes), b->k {}, subs nil, suba nil, subexcess nil, submissing nil]
           (if (seq bes)
             (let [be (first bes), bb (key be), bk (val be)]
               (if (keyword? bb)
-                (let [dir bb
-                      tr (xf bb)
-                      req? (str/ends-with? (name bb) "!")
-                      retsel
-                      (loop [ret ret, sel sel, bbs (seq bk), preamp? true, b->k b->k]
-                        (if (seq bbs)
-                          (let [bb (first bbs)]
-                            (if (= bb '&)
-                              (if preamp?
-                                (recur ret sel (next bbs) false b->k)
-                                (destructure-error (str "& can only appear once in " dir)))
-                              (let [_ (when (and (not preamp?) (symbol? bb))
-                                        (destructure-error
-                                         (str "'" bb "' - binding symbols can only appear before '&', use keys after")))
-                                    bk (if preamp? (tr bb) bb)]
-                                (recur (if (or preamp? req?)
-                                         (push1 ret (if preamp? bb gignore) bk req?)
-                                         ret)
-                                       (conj sel bk)
-                                       (next bbs) preamp?
-                                       (if preamp? (assoc b->k (localize bb) bk) b->k)))))
-                          {:ret ret, :sel sel, :b->k b->k}))]
-                  (recur (:ret retsel) (:sel retsel) (next bes) (:b->k retsel) subs suba))
-                (let [subsel? (and select (map? bb))
+                (if (= :req! bb)
+                  (let [bes (reduce conj (next bes)
+                                    (map #(first {(vary-meta (key %) assoc ::impl-detail-42 true) (val %)})
+                                         bk))]
+                    (recur ret sel bes b->k subs suba subexcess submissing))
+                  (let [dir bb
+                        tr (xf bb)
+                        trk (xfk bb)
+                        req? (str/ends-with? (name bb) "!")
+                        retsel
+                        (loop [ret ret, sel sel, bbs (seq bk), preamp? true, b->k b->k]
+                          (if (seq bbs)
+                            (let [bb (first bbs)]
+                              (if (= bb '&)
+                                (if preamp?
+                                  (recur ret sel (next bbs) false b->k)
+                                  (destructure-error (str "& can only appear once in " dir)))
+                                (let [_ (when (and (not preamp?) (symbol? bb))
+                                          (destructure-error
+                                           (str "'" bb "' - binding symbols can only appear before '&', use keys after")))
+                                      bk (if preamp? (tr bb) (trk bb))]
+                                  (recur (if (or preamp? req?)
+                                           (push1 ret (if preamp? bb gtemp) bk req?)
+                                           ret)
+                                         (conj sel bk)
+                                         (next bbs) preamp?
+                                         (if preamp? (assoc b->k (localize bb) bk) b->k)))))
+                            {:ret ret, :sel sel, :b->k b->k}))]
+                    (recur (:ret retsel) (:sel retsel) (next bes) (:b->k retsel) subs suba subexcess submissing)))
+                (let [req? (-> bb meta ::impl-detail-42)
+                      subsel? (and select (map? bb))
                       bb (if (or (not subsel?) (:select bb))
                            bb
                            (assoc bb :select (gensym "select__")))
@@ -153,23 +187,34 @@
                            bb
                            (assoc bb :all (gensym "all__")))
                       suba (if suball? (assoc suba bk (:all bb)) suba)
+                      subexcess? (and excess (map? bb))
+                      bb (if (or (not subexcess?) (:excess bb))
+                           bb
+                           (assoc bb :excess (gensym "excess__")))
+                      subexcess (if subexcess? (assoc subexcess bk (:excess bb)) subexcess)
+                      submissing? (and missing (map? bb))
+                      bb (if (or (not submissing?) (:missing bb))
+                           bb
+                           (assoc bb :missing (gensym "missing__")))
+                      submissing (if submissing? (assoc submissing bk (:missing bb)) submissing)
                       b->k (if (symbol? bb) (assoc b->k bb bk) b->k)]
-                  (recur (push1 ret bb bk false) (conj sel bk) (next bes) b->k subs suba))))
-            {:ret ret, :sel sel, :b->k b->k, :subs subs, :suba suba}))
-        ret (:ret retsel), sel (:sel retsel), b->k (:b->k retsel)
+                  (recur (push1 ret bb bk req?) (conj sel bk) (next bes) b->k subs suba subexcess submissing))))
+            {:ret ret, :sel sel, :b->k b->k, :subs subs, :suba suba, :subexcess subexcess, :submissing submissing}))
+        ret (:ret retsel), sel (vec (:sel retsel)), b->k (:b->k retsel)
         bk #(if (symbol? %)
               (let [bk (b->k %)]
                 (when (and new-or-code (not bk))
                   (destructure-error (str "symbol " % " in :or does not refer to a binding")))
                 bk)
               %)
-        dm (when defaults (dissoc (zipmap (map bk (keys gdefaults)) (vals gdefaults)) nil))
+        dm (when defaults (zipmap (map bk (keys gdefaults)) (vals gdefaults)))
         _ (and new-or-code (not= (count (select-keys dm sel)) (count defaults))
                (destructure-error (str "keys "
                                        (apply disj (set (keys dm)) sel)
                                        " appear only in :or")))
+        dm (if (empty? dm) nil dm)
         merged (fn [subs]
-                 (list merge-sym (list some-vals-sym dm) gmap (list some-vals-sym subs)))
+                 (list merge-sym dm gmap (list some-vals-sym subs)))
         ret (if select
               (let [mm (gensym "mm__")]
                 (conj ret select
@@ -179,7 +224,14 @@
         ret (if all
               (conj ret all (merged (:suba retsel)))
               ret)
-        ret (if defaults-as (conj ret defaults-as dm) ret)]
+        ret (if excess
+              (conj ret excess
+                    `(~merge-sym (not-empty (apply dissoc ~gmap ~sel)) (~some-vals-sym ~(:subexcess retsel))))
+              ret)
+        ret (if missing
+              (conj ret missing
+                    (list merge-sym missing (list some-vals-sym (:submissing retsel))))
+              ret)]
     ret))
 
 (defn destructure* [bindings loc]

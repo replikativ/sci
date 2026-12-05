@@ -551,6 +551,36 @@
   (is (thrown-with-msg? #?(:cljd cljd.core/ExceptionInfo :clj Exception :cljs js/Error)
                         #"allowed"
                         (tu/eval* "(clojure.core/inc 1)" {:deny '[clojure.core/inc]})))
+  (testing "ns-publics, ns-interns, ns-refers, ns-map and find-var omit a var in :deny"
+    (is (= [false false false false nil true]
+           (tu/eval* "[(contains? (ns-publics 'clojure.core) 'inc)
+                       (contains? (ns-interns 'clojure.core) 'inc)
+                       (contains? (ns-refers *ns*) 'inc)
+                       (contains? (ns-map *ns*) 'inc)
+                       (find-var 'clojure.core/inc)
+                       (contains? (ns-publics 'clojure.core) 'dec)]"
+                     {:deny '[inc]})))
+    (doseq [expr ["(do (alias 'c 'clojure.core) (c/inc 1))"
+                  "(do (require '[clojure.core :as c]) (c/inc 1))"
+                  "(do (refer 'clojure.core :rename '{inc plus}) (plus 1))"
+                  "(@(intern 'clojure.core 'inc) 1)"]]
+      (testing expr
+        (is (thrown-with-msg? #?(:cljd cljd.core/ExceptionInfo :clj Exception :cljs js/Error)
+                              #"allowed"
+                              (tu/eval* expr {:deny '[inc]}))))))
+  (testing "ns-publics and ns-interns list foo/x under :deny [x]"
+    (is (= [true true 1]
+           (tu/eval* "(do (ns foo) (def x 1) (ns user)
+                          [(contains? (ns-publics 'foo) 'x) (contains? (ns-interns 'foo) 'x) foo/x])"
+                     {:deny '[x]}))))
+  (testing ":allow accepts a listed symbol with an alias"
+    (is (= "a,b" (tu/eval* "(do (require '[clojure.string :as str]) (str/join \",\" [\"a\" \"b\"]))"
+                           {:allow '[do require quote str/join]}))))
+  (testing "ns-publics omits a built-in var missing from :allow"
+    (is (= [false true]
+           (tu/eval* "[(contains? (ns-publics 'clojure.core) 'inc)
+                       (contains? (ns-publics 'clojure.core) 'ns-publics)]"
+                     {:allow '[contains? ns-publics quote]}))))
 
   (testing "for/doseq are macroexpanded properly"
     (is (= 'loop* (first (tu/eval* "(macroexpand '(doseq [i [1 2 3]] nil))" {}))))
@@ -900,7 +930,15 @@
                         (eval* "(for [x [1 2 3] :dude []] [i j])")))
   (is (thrown-with-msg? #?(:cljd cljd.core/ExceptionInfo :clj Exception :cljs js/Error)
                         #"args"
-                        (eval* "(for 1 2 3)"))))
+                        (eval* "(for 1 2 3)")))
+  (testing "for body sees only the binding as a local without __ in its name"
+    (is (= '[x] (eval* "(defmacro locals [] (list 'quote (vec (remove #(clojure.string/includes? (name %) \"__\") (keys &env)))))
+                        (first (for [x [1 2]] (locals)))"))))
+  (testing "if-let, when-let, if-some, when-some, when-first and condp bodies see only the binding without __"
+    (is (= '[[a] [a] [a] [a] [a] [_]]
+           (eval* "(defmacro locals [] (list 'quote (vec (remove #(clojure.string/includes? (name %) \"__\") (keys &env)))))
+                   [(if-let [a 1] (locals)) (when-let [a 1] (locals)) (if-some [a 1] (locals))
+                    (when-some [a 1] (locals)) (when-first [a [1]] (locals)) (condp = 1 1 :>> (fn [_] (locals)))]")))))
 
 (deftest doseq-test
   (when-not tu/native?
@@ -1284,7 +1322,11 @@
 
 (deftest metadata-on-var-test
   (is (= 'x (eval* "(def x) (:name (meta #'x))")))
-  (is (= 'foo (eval* "(ns foo) (declare x) (def x 2) (ns-name (:ns (meta #'x)))"))))
+  (is (= 'foo (eval* "(ns foo) (declare x) (def x 2) (ns-name (:ns (meta #'x)))")))
+  #?(:clj
+     (testing "meta of replicate includes :added and :deprecated"
+       (is (= {:added "1.0" :deprecated "1.3"}
+              (eval* "(select-keys (meta #'replicate) [:added :deprecated])"))))))
 
 (deftest eval-colls-once
   ;; #222: note: this only failed with clojure 1.10.1!
@@ -1315,7 +1357,29 @@
                    (eval* "(macroexpand-1 {'a 1} '(cond 1 1))")))
             (is (= '(cond 1 1)
                    (eval* "(macroexpand-1 {'cond 1} '(cond 1 1))"))
-                "local shadows macro"))))
+                "local shadows macro")))
+  (testing "macroexpand-1 expands a macro var in call position"
+    (is (= [1 1] (eval* "(defmacro foo [x] `[~x ~x]) (macroexpand-1 (list #'foo 1))"))))
+  (testing "macroexpand expands a macro var in call position"
+    (is (= '(if true (do 1)) (eval* "(macroexpand (list #'when true 1))"))))
+  #?(:clj (testing "macroexpand-1 expands import to clojure.core/import*"
+            (is (= '(do (clojure.core/import* "java.util.UUID") (clojure.core/import* "java.util.Date"))
+                   (eval* "(macroexpand-1 '(import (java.util UUID Date)))")))))
+  #?(:clj (testing "import resolves to a macro var"
+            (is (true? (eval* "(:macro (meta (resolve 'import)))")))))
+  #?(:clj (testing "an expanded import of a record imports it"
+            (is (true? (eval* "(ns foo) (defrecord R [x]) (ns bar)
+                               (eval (macroexpand '(import (foo R))))
+                               (instance? R (foo/->R 1))"))))))
+
+(deftest macro-var-call-test
+  (testing "a macro var in call position expands"
+    (is (= [1 1] (eval* "(defmacro foo [x] [x x]) (eval (list #'foo 1))"))))
+  (testing "a function var in call position is called"
+    (is (= 2 (eval* "(eval (list #'inc 1))"))))
+  (testing "a macro var in call position sees locals in &env"
+    (is (= '[a] (eval* "(defmacro locals [] (list 'quote (vec (keys &env))))
+                        (eval (list 'let '[a 1] (list #'locals)))")))))
 
 (deftest macroexpand-call-test
   (is (= [1 1] (eval* "(defmacro foo [x] `(bar ~x)) (defmacro bar [x] [x x]) (macroexpand '(foo 1))")))
@@ -1921,19 +1985,17 @@
 #?(:cljd nil
    :clj
    (deftest affine-host-resource-fork-policy-test
-     (testing "lazy realization is rejected"
+     (testing "foreign host lazy realization is rejected"
        (let [parent (tu/forkable-init nil)]
-         (sci/eval-string* parent "(def pending-xs (map inc [1 2 3]))")
+         (sci/intern parent 'user 'pending-xs (map inc [1 2 3]))
          (try
            (sci/fork parent)
            (is false "expected lazy sequence rejection")
            (catch clojure.lang.ExceptionInfo e
              (is (= :lazy-seq (:resource-kind (ex-data e))))))))
-     (testing "pending tasks and consuming resources are rejected"
+     (testing "pending delays and consuming resources are rejected"
        (doseq [[resource expected-kind]
-               [[(java.util.concurrent.FutureTask. (fn [] :done))
-                 :pending-future]
-                [(delay :done) :pending-delay]
+               [[(delay :done) :pending-delay]
                 [(java.io.StringReader. "input") :closeable]
                 [(java.util.Random. 42) :random-generator]
                 [(java.util.ArrayList.) :java-collection]]]
@@ -1949,6 +2011,19 @@
              (catch clojure.lang.ExceptionInfo e
                (is (= expected-kind
                       (:resource-kind (ex-data e)))))))))
+     (testing "a pending Future forks as completed with a forked error"
+       (let [task (java.util.concurrent.FutureTask. (fn [] :done))
+             user-ns (sci/create-ns 'user)
+             parent (tu/forkable-init
+                     {:namespaces
+                      {'user {'task (sci/new-var 'task task {:ns user-ns})}}})
+             forked (sci/eval-string* (sci/fork parent) "task")]
+         (is (not (identical? task forked)))
+         (is (and (future-done? forked) (realized? forked)
+                  (not (future-cancelled? forked))))
+         (is (= :sci/forked-future
+                (:type (ex-data (try @forked (catch clojure.lang.ExceptionInfo e e))))))
+         (is (not (.isDone task)) "the source task is untouched")))
      (testing "a completed Future has immutable task state and may be shared"
        (let [task (java.util.concurrent.FutureTask. (fn [] :done))
              _ (.run task)
@@ -1995,7 +2070,7 @@
 
 #?(:cljd nil
    :clj
-   (deftest fork-waits-for-active-evaluation-test
+   (deftest fork-does-not-wait-for-active-evaluation-test
      (let [entered (promise)
            release (promise)
            parent (tu/forkable-init {:bindings {'block! (fn []
@@ -2004,10 +2079,9 @@
            evaluation (future (sci/eval-string* parent "(block!)"))]
        (is (= true (deref entered 1000 ::timeout)))
        (let [forking (future (sci/fork parent))]
-         (is (= ::waiting (deref forking 50 ::waiting)))
+         (is (map? (deref forking 1000 ::timeout)))
          (deliver release true)
-         (is (= true (deref evaluation 1000 ::timeout)))
-         (is (map? (deref forking 1000 ::timeout)))))))
+         (is (= true (deref evaluation 1000 ::timeout)))))))
 
 #?(:cljd nil
    :clj
@@ -2173,6 +2247,10 @@
     (is (true?
          (sci/eval-string
           "(ns foo) (ns bar) (intern 'foo (with-meta 'x {:a true}) 1) (:a (meta #'foo/x))"))))
+  (testing "an interned var has the unqualified symbol, like a defined var"
+    (when-not tu/native?
+      (is (= 'x (.-sym (sci/eval-string "(ns foo) (ns bar) (intern 'foo 'x 1)"))))
+      (is (= 'y (.-sym (sci/eval-string "(ns foo) (ns bar) (intern 'foo 'y)"))))))
   (testing "intern via API"
     (let [ctx (sci/init {:namespaces {'foo {}}})]
       (sci/intern ctx 'foo 'x 2)
@@ -2302,6 +2380,21 @@
   (let [ctx (sci/init {:features #{:cljs}})]
     (is (= 2 (sci/eval-string* ctx "#?(:clj 1 :cljs 2)")))
     (is (= 2 (sci/eval-string* (sci/merge-opts ctx {}) "#?(:clj 1 :cljs 2)")))))
+
+(deftest merge-opts-preserves-permissions-test
+  (doseq [runtime-mode [:standard :forkable]]
+    (testing (str "permissions survive merge-opts in " runtime-mode " mode")
+      (let [ctx (sci/merge-opts (sci/init {:runtime-mode runtime-mode
+                                           :deny '[load-string]})
+                                {:interrupt-fn (fn [])})]
+        (is (thrown-with-msg? #?(:cljd cljd.core/ExceptionInfo :clj Exception :cljs js/Error) #"not allowed"
+                              (sci/eval-string* ctx "(load-string \"(+ 1 2)\")"))))
+      (let [ctx (sci/merge-opts (sci/init {:runtime-mode runtime-mode
+                                           :allow '[+]})
+                                {:interrupt-fn (fn [])})]
+        (is (= 3 (sci/eval-string* ctx "(+ 1 2)")))
+        (is (thrown-with-msg? #?(:cljd cljd.core/ExceptionInfo :clj Exception :cljs js/Error) #"not allowed"
+                              (sci/eval-string* ctx "(inc 1)")))))))
 
 (deftest dynamic-meta-def-test
   (is (= false (eval* "(def ^{:private (if (odd? 1) false true)} foo) (:private (meta #'foo))")))
@@ -2666,6 +2759,16 @@
 #?(:cljs
    (deftest js-in-test
      (is (true? (sci/eval-string "(js-in \"foo\" #js {:foo 1})")))))
+
+(deftest named-fn-self-reference-test
+  (testing "one arity of a named fn calls another arity"
+    (is (= 3 (eval* "((fn f ([] (f 1)) ([x] (+ x 2))))"))))
+  (testing "a closure inside a named fn calls the named fn"
+    (is (= 6 (eval* "((fn f [n] (if (pos? n) ((fn [] (+ n (f (dec n))))) 0)) 3)"))))
+  (testing "a self reference returns the fn with its metadata"
+    (is (= 1 (eval* "(:a (meta (^{:a 1} (fn f [] f))))"))))
+  (testing "a named fn that ignores its name returns its result"
+    (is (= 2 (eval* "((fn f [x] (inc x)) 1)")))))
 
 ;;;; Scratch
 

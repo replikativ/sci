@@ -266,7 +266,9 @@
                              {:class Integer
                               :static-methods {'valueOf (fn [_Class _s] :forty-two)}}}}]
          (is (= :forty-two (sci/eval-string "(Integer/valueOf \"42\")" opts)))
-         (is (= "ff" (sci/eval-string "(Integer/toHexString 255)" opts)))))
+         (is (= "ff" (sci/eval-string "(Integer/toHexString 255)" opts)))
+         (is (= :forty-two (sci/eval-string "(let [f Integer/valueOf] (f \"42\"))" opts)))
+         (is (= "ff" (sci/eval-string "(let [f Integer/toHexString] (f 255))" opts)))))
      (testing "section-level :closed closes just that section"
        (let [opts {:classes {'java.lang.Integer
                              {:class Integer
@@ -826,9 +828,9 @@
          (try
            (sci/eval-string* ctx "(defn f [] PublicFields/staticFoo)")
            (is (= "static field" (sci/eval-string* ctx "(f)")))
-           (set! PublicFields/staticFoo "mutated")
+           (.set (.getField PublicFields "staticFoo") nil "mutated")
            (is (= "mutated" (sci/eval-string* ctx "(f)")))
-           (finally (set! PublicFields/staticFoo orig)))))
+           (finally (.set (.getField PublicFields "staticFoo") nil orig)))))
      (testing "instance field reads stay live after host mutation"
        (let [ctx (sci/init {:classes {'PublicFields PublicFields}})
              o (PublicFields.)

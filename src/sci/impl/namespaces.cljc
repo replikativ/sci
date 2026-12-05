@@ -13,7 +13,8 @@
                             #?@(:cljs [alter-meta! reset-meta!])
                             memfn
                             time
-                            exists? js-in])
+                            exists? js-in
+                            req! some-vals selector merge])
   (:require
    #?@(:cljd [] :clj [[borkdude.graal.locking]])
    #?(:cljd [cljd.edn :as edn]
@@ -21,9 +22,9 @@
       :cljs [cljs.reader :as edn])
    #?@(:cljd [] :clj [[clojure.java.io :as jio]])
    #?@(:cljd [] :clj [[sci.impl.proxy :as proxy]])
-   #?(:cljd [sci.impl.copy-vars :refer [copy-core-var copy-var macrofy new-var avoid-method-too-large]]
-      :clj [sci.impl.copy-vars :refer [copy-core-var copy-var macrofy new-var avoid-method-too-large]]
-      :cljs [sci.impl.copy-vars :refer [new-var]])
+   #?(:cljd [sci.impl.copy-vars :refer [copy-core-var copy-var macrofy new-var avoid-method-too-large forkable-macro-var]]
+      :clj [sci.impl.copy-vars :refer [copy-core-var copy-var macrofy new-var avoid-method-too-large forkable-macro-var]]
+      :cljs [sci.impl.copy-vars :refer [new-var forkable-macro-var]])
    #?(:cljs [sci.impl.resolve])
    [clojure.set :as set]
    [clojure.string :as str]
@@ -40,6 +41,8 @@
    ;; no hierarchies on cljd, like the host
    #?@(:cljd [] :default [[sci.impl.hierarchies :as hierarchies]])
    [sci.impl.io :as io]
+   [sci.impl.lazy-seq :as lazyseq]
+   [sci.impl.lazy-producers :as lazy-producers]
    [sci.impl.load :as load :refer [load-string load-reader]]
    [sci.impl.macroexpand :as mexpand]
    [sci.impl.macros :as macros]
@@ -61,6 +64,16 @@
 #?(:cljd nil :clj (set! *warn-on-reflection* true))
 
 (def clojure-core-ns sci.impl.utils/clojure-core-ns)
+
+(defn merge
+  "Returns a map that consists of the rest of the maps conj-ed onto
+  the first.  If a key occurs in more than one map, the mapping from
+  the latter (left-to-right) will be the mapping in the result."
+  ([] nil)
+  ([x] x)
+  ([x y] (if (and x y) (into x y) (or x y)))
+  ([x y & maps]
+   (reduce merge (merge x y) maps)))
 
 #?(:cljd nil
    :clj (defn -locking-impl [lockee lock-fn]
@@ -195,7 +208,7 @@
   ([&form _&env bindings then else & _oldform]
    (assert-single-binding-vector &form "if-let" bindings)
    (let [form (bindings 0) tst (bindings 1)
-         tmp (gensym "temp")]
+         tmp (gensym "temp__")]
      `(let [~tmp ~tst]
         (if ~tmp
           ~(with-meta `(let [~form ~tmp]
@@ -209,7 +222,7 @@
   ([&form _&env bindings then else & _oldform]
    (assert-single-binding-vector &form "if-some" bindings)
    (let [form (bindings 0) tst (bindings 1)
-         tmp (gensym "temp")]
+         tmp (gensym "temp__")]
      `(let [~tmp ~tst]
         (if (nil? ~tmp)
           ~else
@@ -222,7 +235,7 @@
   [&form _&env bindings & body]
   (assert-single-binding-vector &form "when-let" bindings)
   (let [form (bindings 0) tst (bindings 1)
-        tmp (gensym "temp")]
+        tmp (gensym "temp__")]
     `(let [~tmp ~tst]
        (when ~tmp
          ~(with-meta
@@ -239,7 +252,7 @@
 (defn when-some* [&form _ bindings & body]
   (assert-single-binding-vector &form "when-some" bindings)
   (let [form (bindings 0) tst (bindings 1)
-        tmp (gensym "temp")]
+        tmp (gensym "temp__")]
     `(let [~tmp ~tst]
        (if (nil? ~tmp)
          nil
@@ -294,7 +307,8 @@
            #?(:clj (.getCause ^Throwable ex)
               :cljs (.-cause ex)))))))
 
-(def assert-var (sci.impl.utils/dynamic-var '*assert* true {:ns clojure-core-ns}))
+(def assert-var (sci.impl.utils/dynamic-var '*assert* true {:ns clojure-core-ns
+                                                       :doc "When set to logical false, 'assert' will omit assertion checks in\n  compiled code. Defaults to true."}))
 
 (defn assert*
   ([_&form _ x]
@@ -390,6 +404,20 @@
 (defn defn-*
   [_ _ name & decls]
   (list* `defn (with-meta name (assoc (meta name) :private true)) decls))
+
+#?(:clj
+   (defn import*
+     [form _ & import-symbols-or-lists]
+     (let [specs (map #(if (and (seq? %) (= 'quote (first %))) (second %) %)
+                      import-symbols-or-lists)]
+       (cons 'do
+             (map #(with-meta (list 'clojure.core/import* %) (meta form))
+                  (reduce (fn [v spec]
+                            (if (symbol? spec)
+                              (conj v (name spec))
+                              (let [p (first spec) cs (rest spec)]
+                                (into v (map #(str p "." %) cs)))))
+                          [] specs))))))
 
 (defn condp*
   [_ _ pred expr & clauses]
@@ -491,7 +519,8 @@
         aliases (get-in @(:env ctx) [:namespaces name :aliases])]
     (zipmap (keys aliases)
             (map (fn [sym]
-                   (sci.impl.utils/namespace-object (:env ctx) sym false nil))
+                   (or (sci.impl.utils/namespace-object (:env ctx) sym false nil)
+                       (sci.lang/->Namespace sym nil false)))
                  (vals aliases)))))
 
 (defn sci-ns-aliases [sci-ns]
@@ -501,11 +530,19 @@
 (defn clean-ns [m]
   (dissoc m :aliases :imports :obj :refer :refers :types))
 
+(defn- permitted-xf
+  "Returns a transducer that keeps the ns map entries :allow and :deny in ctx permit.
+  ns-name qualifies each key, or nil for keys written unqualified."
+  [ctx ns-name]
+  (filter (fn [[k v]]
+            (utils/permitted? ctx (if ns-name (symbol (str ns-name) (str k)) k) v))))
+
 (defn sci-ns-interns* [ctx sci-ns]
   (let [name (sci-ns-name* ctx sci-ns)
         m (get-in @(:env ctx) [:namespaces name])
         m (clean-ns m)]
-    m))
+    (cond->> m
+      (:check-permissions ctx) (into {} (permitted-xf ctx name)))))
 
 (defn sci-ns-interns [sci-ns]
   (let [ctx (store/get-ctx)]
@@ -515,10 +552,9 @@
   (let [name (sci-ns-name* ctx sci-ns)
         m (get-in @(:env ctx) [:namespaces name])
         m (clean-ns m)]
-    (into {} (keep (fn [[k v]]
-                     (when-not (:private (meta v))
-                       [k v]))
-                   m))))
+    (into {} (cond-> (remove (fn [[_ v]] (:private (meta v))))
+               (:check-permissions ctx) (comp (permitted-xf ctx name)))
+          m)))
 
 (defn sci-ns-publics [sci-ns]
   (let [ctx (store/get-ctx)]
@@ -538,17 +574,31 @@
   (let [ctx (store/get-ctx)]
     (sci-ns-imports* ctx sci-ns)))
 
+(def ^:private core-refers-cache (volatile! nil))
+
+(defn- core-refers
+  "Returns the public vars of clojure-core, the clojure.core namespace map.
+  Caches the result for the identical map."
+  [clojure-core]
+  (let [[cached-core cached-refers] @core-refers-cache]
+    (if (identical? cached-core clojure-core)
+      cached-refers
+      (let [refers (into {} (remove (fn [[_ v]]
+                                      (and (utils/var? v)
+                                           (:private (meta v)))))
+                         (clean-ns clojure-core))]
+        (vreset! core-refers-cache [clojure-core refers])
+        refers))))
+
 (defn sci-ns-refers* [ctx sci-ns]
   (let [name (sci-ns-name* ctx sci-ns)
         env @(:env ctx)
-        refers (get-in env [:namespaces name :refers])
-        clojure-core (get-in env [:namespaces 'clojure.core])
-        clojure-core (clean-ns clojure-core)
-        clojure-core (into {} (remove (fn [[_ v]]
-                                        (and (utils/var? v)
-                                             (:private (meta v)))))
-                            clojure-core)]
-    (merge clojure-core refers)))
+        the-ns-map (get-in env [:namespaces name])
+        refers (:refers the-ns-map)
+        excluded (get-in the-ns-map [:refer 'clojure.core :exclude])
+        core (core-refers (get-in env [:namespaces 'clojure.core]))]
+    (cond->> (merge (if (seq excluded) (apply dissoc core excluded) core) refers)
+      (:check-permissions ctx) (into {} (permitted-xf ctx nil)))))
 
 (defn sci-ns-refers [sci-ns]
   (let [ctx (store/get-ctx)]
@@ -559,33 +609,40 @@
     (get-in @(:env ctx) [:namespaces name :types])))
 
 (defn sci-ns-map [sci-ns]
-  (let [ctx (store/get-ctx)]
-    (merge (sci-ns-imports* ctx sci-ns)
-           (sci-ns-refers* ctx sci-ns)
+  (let [ctx (store/get-ctx)
+        imports (sci-ns-imports* ctx sci-ns)]
+    (merge (reduce-kv (fn [m k v] (if (contains? m k) m (assoc m k v)))
+                      (sci-ns-refers* ctx sci-ns)
+                      imports)
            (sci-ns-interns* ctx sci-ns)
            (sci-ns-types* ctx sci-ns))))
 
 (defn sci-ns-unmap [sci-ns sym]
   (let [ctx (store/get-ctx)]
     (assert (symbol? sym)) ; protects :aliases, :imports, :obj, etc.
+    (sci.impl.utils/check-namespace-writable! ctx @(:env ctx) (sci-ns-name* ctx sci-ns))
     (swap! (:env ctx)
            (fn [env]
              (let [name (sci-ns-name* ctx sci-ns)]
                (update-in env [:namespaces name]
                           (fn [the-ns-map]
-                            (cond (contains? (:refers the-ns-map) sym)
-                                  (-> (update the-ns-map :refers dissoc sym)
-                                      ;; remove lingering var that may have been
-                                      ;; overwritten before, see #637
-                                      (dissoc the-ns-map sym))
-                                  (contains? the-ns-map sym)
-                                  (dissoc the-ns-map sym)
-                                  (or
-                                   (contains? (:imports env) sym)
-                                   (contains? (:imports the-ns-map) sym))
-                                  ;; nil marks the imported class as unmapped
-                                  (update the-ns-map :imports assoc sym nil)
-                                  :else the-ns-map)))))))
+                            (cond-> (cond (contains? (:refers the-ns-map) sym)
+                                          (-> (update the-ns-map :refers dissoc sym)
+                                              ;; remove lingering var that may have been
+                                              ;; overwritten before, see #637
+                                              (dissoc the-ns-map sym))
+                                          (contains? the-ns-map sym)
+                                          (dissoc the-ns-map sym)
+                                          (or
+                                           (contains? (:imports env) sym)
+                                           (contains? (:imports the-ns-map) sym))
+                                          ;; nil marks the imported class as unmapped
+                                          (update the-ns-map :imports assoc sym nil)
+                                          :else the-ns-map)
+                              ;; keeps resolution from falling back to clojure.core
+                              (and (not= 'clojure.core name)
+                                   (contains? (core-refers (get-in env [:namespaces 'clojure.core])) sym))
+                              (update-in [:refer 'clojure.core :exclude] (fnil conj #{}) sym))))))))
   nil)
 
 (defn sci-ns-unalias [sci-ns sym]
@@ -605,8 +662,25 @@
 (defn sci-remove-ns [sym]
   (let [ctx (store/get-ctx)
         env (:env ctx)]
+    (sci.impl.utils/check-namespace-writable! ctx @env sym)
     (swap! env update :namespaces dissoc sym)
     nil))
+
+(defn- register-interned-var! [ctx v]
+  ;; Interning through either the SCI or host API must install the same
+  ;; fork-local root descriptor as an analyzed def. In particular, a freshly
+  ;; interned host value must not bypass the fork policy by living only in env.
+  (when (and (:sci.impl/world ctx)
+             (not (world/registered? (:sci.impl/world ctx) v)))
+    (world/register-var! v (sci.impl.vars/getRawRoot v) (meta v)
+                         (sci.impl.vars/getRawWatches v)))
+  v)
+
+(defn- check-intern-permission [ctx ns-name var-sym v]
+  (when (and v
+             (:check-permissions ctx)
+             (not (utils/permitted? ctx (symbol (str ns-name) (str var-sym)) v)))
+    (throw (ex-info (str var-sym " is not allowed!") {:type :sci/error}))))
 
 (defn sci-intern
   ;; in this case the var will become unbound
@@ -615,24 +689,45 @@
          ns (sci-the-ns* ctx ns)
          ns-name (types/getName ns)
          env (:env ctx)]
-     (or (get-in @env [:namespaces ns-name var-sym])
-         (let [var-name (symbol (str ns-name) (str var-sym))
-               new-var (sci.impl.utils/new-var var-name nil (assoc (meta var-sym) :ns ns))]
-           (sci.impl.vars/unbind new-var)
-           (swap! env assoc-in [:namespaces ns-name var-sym] new-var)
-           new-var))))
+     (register-interned-var!
+      ctx
+      (or (when-let [v (get-in @env [:namespaces ns-name var-sym])]
+            (check-intern-permission ctx ns-name var-sym v)
+            v)
+          (let [_ (sci.impl.utils/check-namespace-writable! ctx @env ns-name)
+                m (assoc (meta var-sym) :ns ns)
+                ;; the name symbol's metadata is evaluation's: untrusted
+                b (sci.impl.vars/evaluation-built-in m)
+                new-var (sci.impl.utils/new-var var-sym nil (sci.impl.vars/flag-meta m b) b)]
+            (sci.impl.vars/unbind new-var)
+            (swap! env assoc-in [:namespaces ns-name var-sym] new-var)
+            new-var)))))
   ([ns var-sym val]
    (let [ctx (store/get-ctx)
          ns (sci-the-ns* ctx ns)
          ns-name (types/getName ns)
          env (:env ctx)]
-     (or (when-let [v (get-in @env [:namespaces ns-name var-sym])]
-           (sci.impl.vars/bindRoot v val)
-           v)
-         (let [var-name (symbol (str ns-name) (str var-sym))
-               new-var (sci.impl.utils/new-var var-name val (assoc (meta var-sym) :ns ns))]
-           (swap! env assoc-in [:namespaces ns-name var-sym] new-var)
-           new-var)))))
+     (register-interned-var!
+      ctx
+      (or (when-let [v (get-in @env [:namespaces ns-name var-sym])]
+            (check-intern-permission ctx ns-name var-sym v)
+            (sci.impl.vars/bindRoot v val)
+            v)
+          (let [_ (sci.impl.utils/check-namespace-writable! ctx @env ns-name)
+                ;; A forked world's value lives in its slots only: the shared
+                ;; lineage registry keeps this Var (and its raw root) for the
+                ;; lineage's lifetime, which must not retain the child's value.
+                child? (and (:sci.impl/world ctx) (not (world/primary-world?)))
+                m (assoc (meta var-sym) :ns ns)
+                b (sci.impl.vars/evaluation-built-in m)
+                new-var (sci.impl.utils/new-var var-sym (when-not child? val)
+                                                (sci.impl.vars/flag-meta m b) b)]
+            ;; Slots first: the mapping makes the Var reachable.
+            (if child?
+              (world/register-var! new-var val (meta new-var))
+              (register-interned-var! ctx new-var))
+            (swap! env assoc-in [:namespaces ns-name var-sym] new-var)
+            new-var))))))
 
 (defn sci-bound?
   [sci-var]
@@ -714,10 +809,14 @@
 
 (defn sci-find-var [sym]
   (if (qualified-symbol? sym)
-    (let [nsname (-> sym namespace symbol)
+    (let [ctx (store/get-ctx)
+          nsname (-> sym namespace symbol)
           sym' (-> sym name symbol)]
-      (if-let [namespace (-> (store/get-ctx) :env deref :namespaces (get nsname))]
-        (get namespace sym')
+      (if-let [namespace (-> ctx :env deref :namespaces (get nsname))]
+        (let [v (get namespace sym')]
+          (when (or (not (:check-permissions ctx))
+                    (utils/permitted? ctx sym v))
+            v))
         (throw (new #?(:cljd ArgumentError
                        :clj IllegalArgumentException
                        :cljs js/Error)
@@ -866,10 +965,11 @@
 #?(:clj
    (def clojure-lang
      {:private true
-      :obj (sci.lang/->Namespace 'clojure.lang nil)
+      :obj (sci.lang/->Namespace 'clojure.lang nil false)
       ;; IDeref as protocol instead of class
       'IDeref core-protocols/deref-protocol
       'deref core-protocols/deref
+      'IBlockingDeref core-protocols/blocking-deref-protocol
       ;; IAtom as protocol instead of class
       'IAtom core-protocols/swap-protocol
       'swap core-protocols/swap
@@ -884,65 +984,89 @@
 
 ;;;; Record impl
 
-(defn -create-type [data]
-  (let [ctx (store/get-ctx)
-        env (:env ctx)
-        cnn (sci.impl.utils/current-ns-name)
-        type-name (symbol (let [s (clojure.core/str (:sci.impl/type-name data))
-                                i (str/last-index-of s ".")]
-                            (if i (subs s (inc i)) s)))
-        ;; adopt the Type that analyze-deftype* registered at analysis time:
-        ;; analyzed method bodies and factories reference that object, so
-        ;; creating a fresh one here would make (instance? Foo x) and native
-        ;; protocol installs miss
-        existing (let [t (get-in @env [:namespaces cnn :types type-name])]
-                   (when (and (sci.impl.utils/sci-type? t)
-                              (= (:sci.impl/type-name (types/getVal t))
-                                 (:sci.impl/type-name data)))
-                     t))
-        data (if existing
-               (merge (types/getVal existing) data)
-               data)
-        ;; on CLJS every sci deftype and defrecord gets its own JS prototype
-        ;; so that native protocols can be implemented/extended per type (see
-        ;; sci.impl.deftype/-install-native-protocol!)
-        data #?(:cljs (if (:sci.impl/js-prototype data)
-                        data
-                        (assoc data :sci.impl/js-prototype
-                               (sci.impl.deftype/new-js-prototype
-                                (if (:sci.impl/record data)
-                                  sci.impl.records/SciRecord
-                                  sci.impl.deftype/SciType))))
-                :default data)
-        ;; fields become JS accessors on the prototype so host-style
-        ;; interop ((.-field x), set!) matches compiled CLJS semantics
-        _ #?(:cljs (when-let [fields (:sci.impl/fields data)]
-                     (sci.impl.deftype/-install-field-accessors!
-                      (:sci.impl/js-prototype data) fields
-                      (boolean (:sci.impl/record data))))
-             :default nil)
-        t (if existing
-            (do (types/setVal existing data)
-                existing)
-            (sci.lang/->Type data))]
-    (world/register-type!
-     t data #?(:cljs sci.impl.deftype/fork-type-data :default nil))
-    (swap! env (fn [env]
-                 (-> env
-                     (update-in [:namespaces cnn :types] assoc type-name t)
-                     ;; Remove any var that might have been created by (declare)
-                     (update-in [:namespaces cnn] dissoc type-name))))
-    t))
+(defn -create-type
+  "Define a SCI type in the current world. `t` is the exact Type analysis
+   created (instances, factories and methods reference it) and `ns-sym` its
+   namespace; without them (older expansions) it is looked up by name in the
+   current namespace."
+  ([data] (-create-type data nil nil))
+  ([data t ns-sym]
+   (let [ctx (store/get-ctx)
+         ;; SCI's expansion never passes a prototype, and `-create-type` is
+         ;; reachable from interpreted code: the JS prototype (the operand of
+         ;; the fixed copier `fork-type-data`) only comes from SCI below
+         data (dissoc data :sci.impl/js-prototype)
+         env (:env ctx)
+         cnn (or ns-sym (sci.impl.utils/current-ns-name))
+         type-name (symbol (let [s (clojure.core/str (:sci.impl/type-name data))
+                                 i (str/last-index-of s ".")]
+                             (if i (subs s (inc i)) s)))
+         ;; (str t) is the type's name from its host field: no world read
+         existing (if (sci.impl.utils/sci-type? t)
+                    t
+                    (let [t (get-in @env [:namespaces cnn :types type-name])]
+                      (when (and (sci.impl.utils/sci-type? t)
+                                 (= (clojure.core/str t) (clojure.core/str (:sci.impl/type-name data))))
+                        t)))
+         ;; The definition starts from this world's own data (a world without
+         ;; it from a copy of the host field): never from another world's,
+         ;; whose CLJS prototype it would then mutate.
+         fork-fn #?(:cljs sci.impl.deftype/fork-type-data :default nil)
+         data (if existing
+                (dissoc (merge (world/-own-data existing fork-fn) data)
+                        :sci.impl/declared)
+                data)
+         ;; on CLJS every sci deftype and defrecord gets its own JS prototype
+         ;; so that native protocols can be implemented/extended per type (see
+         ;; sci.impl.deftype/-install-native-protocol!). A record extended
+         ;; before its definition got a deftype prototype: rebase it.
+         data #?(:cljs (let [base (if (:sci.impl/record data)
+                                    sci.impl.records/SciRecord
+                                    sci.impl.deftype/SciType)
+                             proto (:sci.impl/js-prototype data)]
+                         (cond
+                           (nil? proto)
+                           (assoc data :sci.impl/js-prototype
+                                  (sci.impl.deftype/new-js-prototype base))
+                           (identical? (js/Object.getPrototypeOf proto) (.-prototype base))
+                           data
+                           :else
+                           (let [rebased (sci.impl.deftype/new-js-prototype base)]
+                             (js/Object.defineProperties
+                              rebased (js/Object.getOwnPropertyDescriptors proto))
+                             (assoc data :sci.impl/js-prototype rebased))))
+                 :default data)
+         ;; fields become JS accessors on the prototype so host-style
+         ;; interop ((.-field x), set!) matches compiled CLJS semantics
+         _ #?(:cljs (when-let [fields (:sci.impl/fields data)]
+                      (sci.impl.deftype/-install-field-accessors!
+                       (:sci.impl/js-prototype data) fields
+                       (boolean (:sci.impl/record data))))
+              :default nil)
+         _ (utils/check-namespace-writable! ctx @env cnn)
+         t (if existing existing (sci.lang/new-type data))]
+     ;; The type's slot is written before the mapping publishes it. The env
+     ;; swap is outside any section: env watches are user code. Only this
+     ;; successful definition elects the home (the first definer wins).
+     (world/define-type-slot! t fork-fn)
+     (types/setVal t data)
+     (world/elect-type-home! t)
+     (swap! env (fn [env]
+                  (-> env
+                      (update-in [:namespaces cnn :types] assoc type-name t)
+                      ;; Remove any var that might have been created by (declare)
+                      (update-in [:namespaces cnn] dissoc type-name))))
+     t)))
 
 (def sci-impl-records
-  {:obj (sci.lang/->Namespace 'sci.impl.records nil)
+  {:obj (sci.lang/->Namespace 'sci.impl.records nil false)
    :private true
    'toString sci.impl.records/to-string
    '-create-record-type -create-type
    '->record-impl sci.impl.records/->record-impl})
 
 (def sci-impl-deftype
-  {:obj (sci.lang/->Namespace 'sci.impl.deftype nil)
+  {:obj (sci.lang/->Namespace 'sci.impl.deftype nil false)
    :private true
    'toString sci.impl.deftype/to-string
    #?@(:clj ['equals sci.impl.deftype/equals
@@ -954,11 +1078,28 @@
    #?@(:cljs ['-install-native-protocol! sci.impl.deftype/-install-native-protocol!])
    'type types/type-impl})
 
+#?(:clj
+   (mm/register-internal-multi-fns!
+    {core-protocols/deref :clojure.lang/deref
+     core-protocols/swap :clojure.lang/swap
+     core-protocols/reset :clojure.lang/reset
+     core-protocols/compareAndSet :clojure.lang/compareAndSet
+     core-protocols/swapVals :clojure.lang/swapVals
+     core-protocols/resetVals :clojure.lang/resetVals
+     core-protocols/inst-ms* :clojure.core/inst-ms*
+     types/sci-invoke :clojure.lang/invoke
+     types/sci-apply-to :clojure.lang/applyTo
+     sci.impl.deftype/to-string :sci.impl.deftype/toString
+     sci.impl.deftype/equals :sci.impl.deftype/equals
+     sci.impl.deftype/hashCode :sci.impl.deftype/hashCode
+     sci.impl.records/to-string :sci.impl.records/toString}))
+
 (def sci-impl-protocols
-  {:obj (sci.lang/->Namespace 'sci.impl.protocols nil)
+  {:obj (sci.lang/->Namespace 'sci.impl.protocols nil false)
    :private true
    #?@(:cljs ['-extend-native! sci.impl.protocols/-extend-native!])
-   'type->str sci.impl.protocols/type->str})
+   'type->str sci.impl.protocols/type->str
+   '-extend-satisfies! sci.impl.protocols/-extend-satisfies!})
 
 ;;;; REPL vars
 
@@ -981,24 +1122,6 @@
 
 ;;;; Clojure 1.11.0 kwargs
 
-#?(:clj (defmacro when-<-clojure-1.11.0 [& body]
-          (let [{:keys [:major :minor]} *clojure-version*]
-            (when-not (or (> major 1)
-                          (and (= 1 major)
-                               (>= minor 11)))
-              `(do ~@body)))))
-
-#?(:clj
-   (when-<-clojure-1.11.0
-       (defn seq-to-map-for-destructuring
-         "Builds a map from a seq as described in
-  https://clojure.org/reference/special_forms#keyword-arguments"
-         {:added "1.11"}
-         [s]
-         (if (next s)
-           (clojure.lang.PersistentArrayMap/createAsIfByAssoc (to-array s))
-           (if (seq s) (first s) clojure.lang.PersistentArrayMap/EMPTY)))))
-
 #?(:cljs
    (sci.impl.cljs/when-not-var-exists seq-to-map-for-destructuring
                                       (defn seq-to-map-for-destructuring
@@ -1015,7 +1138,7 @@
                                 :clj (Object.)
                                 :cljs (js/Object.)))
 
-(defn req!*
+(defn req!
   "Like arity-2 'get', but throws if key not present."
   [m k]
   (let [v (get m k req-not-found)]
@@ -1026,13 +1149,54 @@
                   (str "Missing required key: " (if (string? k) (pr-str k) k))))
       v)))
 
-(defn some-vals*
+(defn some-vals
   "Returns a map with only the non-nil values of map m. Returns nil if
   m has no non-nil vals."
   [m]
-  (reduce-kv
-   (fn [m k v] (if (some? v) (assoc m k v) m))
-   nil m))
+  (when m
+    (reduce-kv
+     (fn [m k v] (if (some? v) (assoc m k v) m))
+     nil m)))
+
+(defn selector
+  "Builds a selecting-fn from m, a map destructuring form that must
+  include one or more of the :select, :all, :missing, and :excess
+  directives. The return function takes a collection, destructures it
+  per m, and returns a map of the result(s).
+
+  If m has exactly one directive, the result is the value that
+  directive would yield. If m has more than one directive, then it
+  returns a map of directives to values.
+
+  As in destructuring, :missing controls whether missing required keys
+  throw or are collected.
+
+  While a map destructuring form may and sometimes must include
+  bindings, selector doesn't produce bindings, thus ignoring the
+  associated directive names.
+
+  Throws an exception if the argument is not a map."
+  {:arglists '([m])}
+  [_ _ m]
+  (when (not (map? m))
+    (throw (new #?(:cljd ArgumentError
+                   :clj IllegalArgumentException
+                   :cljs js/Error)
+                "expected a map")))
+  (let [dirs [:select :excess :missing :all]
+        names (zipmap (filter m dirs) (repeatedly gensym))
+        gmap (gensym "map__")]
+    (if (empty? names)
+      (throw (new #?(:cljd ArgumentError
+                     :clj IllegalArgumentException
+                     :cljs js/Error)
+                  "form must contain at least one of :select :excess :missing :all"))
+      (list 'clojure.core/fn (gensym "selector")
+            [gmap]
+            (list 'clojure.core/let [(merge m names) gmap]
+                  (if (= 1 (count names))
+                    (-> names first val)
+                    (list 'clojure.core/some-vals names)))))))
 
 #?(:clj (def clojure-version-var
           (sci.impl.utils/dynamic-var
@@ -1087,28 +1251,39 @@
        (apply refs/alter-meta!* iref f args)
        (cond
          (utils/namespace? iref)
-         (let [current-meta (meta iref)]
+         (let [current-meta (meta iref)
+               source (vars/meta-write-source)
+               f (vars/meta-fn iref f source)]
            (vars/with-writeable-namespace iref current-meta
-             (if (world/current-world)
-               (let [m (world/alter-namespace-meta!
-                        iref current-meta f args)]
-                 (when (world/primary-world?)
-                   (cljs.core/reset-meta! iref m))
-                 m)
-               (apply cljs.core/alter-meta! iref f args))))
+             (vars/commit-built-in!
+              iref
+              (if (world/current-world)
+                (world/alter-namespace-meta!
+                 iref current-meta f args
+                 (when (world/primary-world?) #(sci.lang/-mirror-meta! iref %)))
+                (apply cljs.core/alter-meta! iref f args))
+              source)))
 
          (utils/var? iref)
-         (let [current-meta (meta iref)]
+         (let [current-meta (meta iref)
+               source (vars/meta-write-source)
+               f (vars/meta-fn iref f source)]
            (vars/with-writeable-var iref current-meta
-             (if (world/current-world)
-               (let [m (world/alter-var-meta! iref current-meta f args)]
-                 (when (world/primary-world?)
-                   (cljs.core/reset-meta! iref m))
-                 m)
-               (apply cljs.core/alter-meta! iref f args))))
+             (vars/commit-built-in!
+              iref
+              (if (world/current-world)
+                (world/alter-var-meta!
+                 iref current-meta f args
+                 (when (world/primary-world?) #(sci.lang/-mirror-meta! iref %)))
+                (apply cljs.core/alter-meta! iref f args))
+              source)))
 
          (utils/sci-type? iref)
-         (types/setVal iref (apply f (types/getVal iref) args))
+         ;; this world's own data, copied first (with its own JS prototype)
+         ;; when it has none: never another world's
+         (types/setVal iref (sci.impl.deftype/altered-type-data
+                             (world/-own-data! iref sci.impl.deftype/fork-type-data)
+                             f args))
 
          :else
          (let [m (meta iref)]
@@ -1123,24 +1298,32 @@
        (refs/reset-meta!* iref m)
        (cond
          (utils/namespace? iref)
-         (let [current-meta (meta iref)]
+         (let [current-meta (meta iref)
+               source (vars/meta-write-source)
+               m (vars/meta-to-write iref m source)]
            (vars/with-writeable-namespace iref current-meta
-             (if (world/current-world)
-               (do (world/reset-namespace-meta! iref m)
-                   (when (world/primary-world?)
-                     (cljs.core/reset-meta! iref m))
-                   m)
-               (cljs.core/reset-meta! iref m))))
+             (vars/commit-built-in!
+              iref
+              (if (world/current-world)
+                (do (world/reset-namespace-meta!
+                     iref m (when (world/primary-world?) #(sci.lang/-mirror-meta! iref %)))
+                    m)
+                (cljs.core/reset-meta! iref m))
+              source)))
 
          (utils/var? iref)
-         (let [current-meta (meta iref)]
+         (let [current-meta (meta iref)
+               source (vars/meta-write-source)
+               m (vars/meta-to-write iref m source)]
            (vars/with-writeable-var iref current-meta
-             (if (world/current-world)
-               (do (world/reset-var-meta! iref m)
-                   (when (world/primary-world?)
-                     (cljs.core/reset-meta! iref m))
-                   m)
-               (cljs.core/reset-meta! iref m))))
+             (vars/commit-built-in!
+              iref
+              (if (world/current-world)
+                (do (world/reset-var-meta!
+                     iref m (when (world/primary-world?) #(sci.lang/-mirror-meta! iref %)))
+                    m)
+                (cljs.core/reset-meta! iref m))
+              source)))
 
          :else
          (cljs.core/reset-meta! iref m)))))
@@ -1223,7 +1406,13 @@
                  imap))]
     `(let* [~ge ~e] (case* ~ge 0 0 ~default ~imap :sparse :hash-equiv nil))))
 
-(defn- fork-loaded-libs [libs]
+(defn fork-loaded-libs
+  "SCI's own copier of the `*loaded-libs*` Var (installed by `init` /
+   `merge-opts`, `sci.impl.world/install-var-fork-fns!`). Its operand is the
+   Var's root: a built-in Var only SCI writes, holding a ref (an atom off the
+   JVM) that only SCI's `add-loaded-lib` updates with `conj`. The deref runs
+   no user code; on the JVM it may wait for that short commit's ref lock."
+  [libs]
   (#?(:clj ref :cljs atom :cljd atom) @libs))
 
 (defn loaded-libs** [syms]
@@ -1235,8 +1424,7 @@
    {:doc "A ref to a sorted set of symbols representing loaded libs"
     :ns clojure-core-ns
     :private true
-    :sci/built-in true
-    :sci.impl/fork-fn fork-loaded-libs}))
+    :sci/built-in true}))
 
 (defn loaded-libs* []
   (-> (store/get-ctx) :env deref :namespaces
@@ -1285,6 +1473,9 @@
                  (do (clojure.core/-add-loaded-lib '~name) nil)))]
     ;;(println exp)
     exp))
+
+(defn forkable-lazy-seq* [_ _ & body]
+  (list 'clojure.core/-lazy-seq* (list* 'fn* [] body)))
 
 (defn lazy-seq*
   [_ _ & body]
@@ -1409,7 +1600,7 @@
        [p f]
        (.finally p (vars/binding-continuation-fn f)))
 
-     (def async-await-namespace (sci.lang/->Namespace 'sci.impl.async-await nil))))
+     (def async-await-namespace (sci.lang/->Namespace 'sci.impl.async-await nil false))))
 
 (defn eval* [form]
   (let [ctx (store/get-ctx)]
@@ -1661,6 +1852,7 @@
      'cond-> (macrofy 'cond-> cond->*)
      'cond->> (macrofy 'cond->> cond->>*)
      'condp (macrofy 'condp condp*)
+     #?@(:clj ['import (macrofy 'import import*)])
      'conj (copy-core-var conj)
      'conj! (copy-core-var conj!)
      'cons (copy-core-var cons)
@@ -1845,7 +2037,7 @@
      'meta (copy-core-var meta)
      'memfn (copy-var memfn clojure-core-ns {:macro true})
      'memoize (copy-core-var memoize)
-     'merge (copy-core-var merge)
+     'merge (copy-var merge clojure-core-ns)
      'merge-with (copy-core-var merge-with)
      'min (copy-core-var min)
      'min-key (copy-core-var min-key)
@@ -1933,7 +2125,7 @@
      'reduce-kv (copy-core-var reduce-kv)
      'reduced (copy-core-var reduced)
      'reduced? (copy-core-var reduced?)
-     'req! (copy-var req!* clojure-core-ns {:name 'req!})
+     'req! (copy-var req! clojure-core-ns)
      'reset! (copy-var core-protocols/reset!* clojure-core-ns {:name 'reset!})
      'reset-thread-binding-frame-impl (new-var 'reset-thread-binding-frame-impl sci.impl.vars/reset-thread-binding-frame)
      'resolve (copy-var sci-resolve clojure-core-ns {:name 'resolve})
@@ -1950,11 +2142,12 @@
      'set? (copy-core-var set?)
      'sequential? (copy-core-var sequential?)
      'select-keys (copy-core-var select-keys)
+     'selector (macrofy 'selector selector)
      #?@(:clj ['short-array (copy-core-var short-array)])
      'simple-keyword? (copy-core-var simple-keyword?)
      'simple-symbol? (copy-core-var simple-symbol?)
      'some? (copy-core-var some?)
-     'some-vals (copy-var some-vals* clojure-core-ns {:name 'some-vals})
+     'some-vals (copy-var some-vals clojure-core-ns)
      'some-> (macrofy 'some-> some->*)
      'some->> (macrofy 'some->> some->>*)
      'string? (copy-core-var string?)
@@ -2137,7 +2330,16 @@
 
  (def forkable-core-overrides
    (merge
-    {'deref (copy-var core-protocols/forkable-deref* clojure-core-ns
+    (into {} (keep (fn [[sym v]]
+                     (when (and (utils/var? v) (:macro (meta v)))
+                       [sym (forkable-macro-var sym v)])))
+          clojure-core)
+    (into {} (map (fn [[sym f]] [sym (copy-var f clojure-core-ns
+                                              {:name sym :copy-meta-from (symbol "clojure.core" (str sym))})]))
+          lazy-producers/producer-functions)
+    {'lazy-seq (macrofy 'lazy-seq forkable-lazy-seq*)
+     '-lazy-seq* (new-var '-lazy-seq* lazyseq/lazy-seq* clojure-core-ns)
+     'deref (copy-var core-protocols/forkable-deref* clojure-core-ns
                       {:name 'deref})
      'apply (copy-var core-protocols/forkable-apply clojure-core-ns
                       {:name 'apply})
@@ -2211,16 +2413,17 @@
  (defn doc
    [_ _ sym]
    ;; emit ~'resolve etc unqualified, the cljd host would qualify them into this ns
-   `(let [special-doc# (try (~'resolve '~'clojure.repl/special-doc) (catch #?(:cljs :default :default ~'Exception) ~'_ nil))
-          special# (when special-doc# (special-doc# '~sym))]
-      (if special#
-        (~'clojure.repl/print-doc special#)
-        (if-let [var# (~'resolve '~sym)]
-          (when (~'var? var#)
-            (~'clojure.repl/print-doc (meta var#)))
-          (if-let [ns# (~'find-ns '~sym)]
-            (~'clojure.repl/print-doc (assoc (meta ns#)
-                                             :name (~'ns-name ns#))))))))
+   (let [sym (get '{& fn catch try finally try} sym sym)]
+     `(let [special-doc# (try (~'resolve '~'clojure.repl/special-doc) (catch #?(:cljs :default :default ~'Exception) ~'_ nil))
+            special# (when special-doc# (special-doc# '~sym))]
+        (if special#
+          (~'clojure.repl/print-doc special#)
+          (if-let [var# (~'resolve '~sym)]
+            (when (~'var? var#)
+              (~'clojure.repl/print-doc (meta var#)))
+            (if-let [ns# (~'find-ns '~sym)]
+              (~'clojure.repl/print-doc (assoc (meta ns#)
+                                               :name (~'ns-name ns#)))))))))
 
  (defn find-doc
    "Prints documentation for any var whose documentation or name
@@ -2393,13 +2596,13 @@
                                    (+ 2 (- (count (.getStackTrace cause))
                                            (count st)))))))))))))
 
- (def clojure-repl-namespace (sci.lang/->Namespace 'clojure.repl nil))
+ (def clojure-repl-namespace (sci.lang/->Namespace 'clojure.repl nil false))
 
  (def clojure-repl
    {:obj clojure-repl-namespace
     'dir-fn (new-var 'dir-fn dir-fn clojure-repl-namespace)
     'dir (macrofy 'dir dir clojure-repl-namespace)
-    'print-doc (with-meta print-doc {:private true})
+    'print-doc (new-var 'print-doc print-doc clojure-repl-namespace {:private true})
     'doc (macrofy 'doc doc clojure-repl-namespace)
     'find-doc (new-var 'find-doc find-doc clojure-repl-namespace)
     'apropos (new-var 'apropos apropos clojure-repl-namespace)
@@ -2421,17 +2624,17 @@
      `(do ~@(map (fn [a] (apply-template argv expr a))
                  (partition c values)))))
 
- (def clojure-template-namespace (sci.lang/->Namespace 'clojure.template nil))
+ (def clojure-template-namespace (sci.lang/->Namespace 'clojure.template nil false))
 
  (def clojure-template
    {:obj clojure-template-namespace
     'apply-template (copy-var apply-template clojure-template-namespace)
     'do-template (macrofy 'do-template do-template clojure-template-namespace)})
 
- (def clojure-string-namespace (sci.lang/->Namespace 'clojure.string nil))
- (def clojure-set-namespace (sci.lang/->Namespace 'clojure.set nil))
- (def clojure-walk-namespace (sci.lang/->Namespace 'clojure.walk nil))
- (def clojure-edn-namespace (sci.lang/->Namespace 'clojure.edn nil))
+ (def clojure-string-namespace (sci.lang/->Namespace 'clojure.string nil false))
+ (def clojure-set-namespace (sci.lang/->Namespace 'clojure.set nil false))
+ (def clojure-walk-namespace (sci.lang/->Namespace 'clojure.walk nil false))
+ (def clojure-edn-namespace (sci.lang/->Namespace 'clojure.edn nil false))
 
  (def macroexpand-all
    (sci.lang/->Var (fn [form]
@@ -2449,6 +2652,7 @@
                   nil
                   nil
                   clojure-walk-namespace
+                  false
                   false))
 
  (def clojure-walk-ns

@@ -49,7 +49,8 @@
   ([name init-val] (new-var name init-val (meta name)))
   ([name init-val meta]
    (let [meta (assoc meta :name (utils/unqualify-symbol name))]
-     (sci.lang/->Var init-val name meta false false nil (:ns meta) false))))
+     (sci.lang/->Var init-val name meta false false nil (:ns meta) false
+                     (boolean (:sci/built-in meta))))))
 
 (defn new-dynamic-var
   "Same as new-var but adds :dynamic true to meta."
@@ -58,7 +59,8 @@
   ([name init-val] (new-dynamic-var name init-val (meta name)))
   ([name init-val meta]
    (let [meta (assoc meta :dynamic true :name (utils/unqualify-symbol name))]
-     (sci.lang/->Var init-val name meta false false nil (:ns meta) false))))
+     (sci.lang/->Var init-val name meta false false nil (:ns meta) false
+                     (boolean (:sci/built-in meta))))))
 
 (defn with-detached-context
   "Invoke zero-argument `f` outside the currently executing SCI context.
@@ -116,7 +118,8 @@
      (sci.lang/->Var
       (vary-meta init-val
                  assoc :sci/macro true)
-      name meta false false nil (:ns meta) false))))
+      name meta false false nil (:ns meta) false
+      (boolean (:sci/built-in meta))))))
 
 (macros/deftime
   (defmacro copy-var
@@ -314,42 +317,61 @@
 (defn alter-var-meta!
   "Atomically alter metadata for SCI Var `v` in its home world, or in the
   world selected by `call-with-context`. This is the portable host boundary;
-  ClojureScript's native `alter-meta!` writes object fields directly."
+  ClojureScript's native `alter-meta!` writes object fields directly. A host
+  call is trusted: `:sci/built-in` in the result sets or clears the Var's
+  built-in flag, for every context holding the Var (clearing a built-in
+  Var still requires the write check: an `:unrestricted` selected ctx)."
   [v f & args]
-  (world/call-with-var-context
-   v
-   (fn []
-     (let [current (meta v)]
-       (vars/with-writeable-var v current
-         (if (world/current-world)
-           (let [m (world/alter-var-meta! v current f args)]
-             (when (world/primary-world?)
-               (utils/reset-meta!* v m))
-             m)
-           (apply #?(:cljd utils/alter-meta!* :default c/alter-meta!)
-                  v f args)))))))
+  (let [f (vars/meta-fn v f :host)]
+    (world/call-with-var-context
+     v
+     (fn []
+       (let [current (meta v)]
+         (vars/with-writeable-var v current
+           (vars/commit-built-in!
+            v
+            (if (world/current-world)
+              (world/alter-var-meta! v current f args
+                                     (when (world/primary-world?)
+                                       #(sci.lang/-mirror-meta! v %)))
+              (let [update-meta (fn []
+                                  (let [m (apply f current args)]
+                                    (sci.lang/-mirror-meta! v m)
+                                    m))]
+                #?(:clj (locking v (update-meta))
+                   :default (update-meta))))
+            :host)))))))
 
 (defn reset-var-meta!
-  "Reset metadata for SCI Var `v` in its home or explicitly selected world."
+  "Reset metadata for SCI Var `v` in its home or explicitly selected world.
+  A host call is trusted: `:sci/built-in` in `m` sets or clears the Var's
+  built-in flag, for every context holding the Var (clearing a built-in
+  Var still requires the write check: an `:unrestricted` selected ctx)."
   [v m]
-  (world/call-with-var-context
+  (let [m (vars/meta-to-write v m :host)]
+   (world/call-with-var-context
    v
    (fn []
      (let [current (meta v)]
        (vars/with-writeable-var v current
-         (if (world/current-world)
-           (do (world/reset-var-meta! v m)
-               (when (world/primary-world?)
-                 (utils/reset-meta!* v m))
-               m)
-           (utils/reset-meta!* v m)))))))
+         (vars/commit-built-in!
+          v
+          (if (world/current-world)
+            (do (world/reset-var-meta! v m
+                                       (when (world/primary-world?)
+                                         #(sci.lang/-mirror-meta! v %)))
+                m)
+            (do (sci.lang/-mirror-meta! v m) m))
+          :host)))))))
 
 (defn intern
   "Finds or creates a sci var named by the symbol name in the namespace
   ns (which can be a symbol or a sci namespace), setting its root
   binding to val if supplied. The namespace must exist in the ctx. The
   sci var will adopt any metadata from the name symbol.  Returns the
-  sci var."
+  sci var. Interning is the operation interpreted code performs too, so
+  `:sci/built-in` on the name makes a new Var read-only only in an
+  `:unrestricted` ctx; build host built-in Vars with `new-var`."
   ([ctx sci-ns name]
    (store/with-ctx ctx
      (world/with-active-world ctx #(namespaces/sci-intern sci-ns name))))
@@ -389,6 +411,19 @@
   need application-specific isolation. SCI-owned mutable primitives are
   already world-relative and retain identity.
 
+  - `:fork-fns`: optional map from SCI Var to a one-argument copy-time fork
+  fn (also accepted by `merge-opts`; ignored by a `:standard` context). A
+  fork calls it on the Var's value while it copies the source world, under
+  the source's write locks, instead of `Forkable`/`:fork-fn` processing
+  after the copy: it is trusted host code that must not block, take a lock
+  or run interpreted code. `identity` keeps a host Var's value (e.g. an
+  implementation table whose Vars are rebound dynamically) shared by every
+  fork. It is policy for the whole lineage (all forks and siblings of the
+  context), installed when the host calls `init` / `merge-opts` and never
+  changed afterwards: the same fn again is a no-op, a different one is
+  refused. This option is the only way a Var gets a copier; Var metadata
+  (formerly `:sci.impl/fork-fn`) is ignored.
+
   - `:runtime-mode`: `:standard` (the default) retains SCI's direct hot paths.
   `:forkable` enables isolated runtime worlds for Vars, dynamic bindings and
   SCI-owned mutable primitives.
@@ -415,6 +450,11 @@
 (defn fork
   "Forks a context (as produced with `init`) into an isolated runtime world.
 
+  A fork never waits for an evaluation: it may run while other threads
+  evaluate in `ctx`, or from inside an evaluation of `ctx` itself. The child
+  then sees the writes published before the fork (a cut between individual
+  writes such as one def), not necessarily a whole evaluation.
+
   Existing SCI Vars and SCI-created mutable primitives retain identity, but
   their values diverge after the fork. Host values may implement
   `sci.fork/Forkable`; `opts` may contain `:fork-fn`, which overrides the
@@ -427,16 +467,21 @@
                      (:fork-fn opts)
                      (:fork-fn ctx))
            fork-value (fork/value-forker fork-fn)
-           forked-world (world/fork-world
-                         source-world fork-value
-                         #(cond
-                            (utils/var? %) (vars/getRawRoot %)
-                            (utils/namespace? %) (meta %)
-                            (utils/sci-type? %) (t/getVal %)
-                            :else (c/deref %))
-                         meta)]
+           ;; The environment is read inside the copy section, after the
+           ;; cells: every mapping it holds was published after its slots.
+           [forked-world env]
+           (world/fork-world
+            source-world fork-value
+            #(cond
+               (utils/var? %) (vars/getRawRoot %)
+               (utils/namespace? %) (meta %)
+               (utils/sci-type? %) (t/getVal %)
+               :else (c/deref %))
+            meta
+            (fn [f] (store/with-ctx ctx (f)))
+            #(deref (:env ctx)))]
        (assoc ctx
-              :env (atom @(:env ctx))
+              :env (atom env)
               :fork-fn fork-fn
               :sci.impl/primary? false
               :sci.impl/world forked-world
@@ -444,6 +489,33 @@
      ;; Preserve the historical namespace-environment fork for standard
      ;; contexts. Full live-state isolation is opt-in via :runtime-mode.
      (update ctx :env (fn [env] (atom @env))))))
+
+(defn retire!
+  "Retire a forkable context now and release its managed realization caches.
+   Future evaluation or forking through this context is refused; evaluations
+   already running in it (also the caller's own) finish against it. Once none
+   is left its state is cleared; Vars it defined then refuse access. Related
+   worlds remain usable. This does not close arbitrary host resources.
+   Standard contexts have no managed world and are unaffected."
+  [ctx]
+  (when-let [runtime-world (:sci.impl/world ctx)]
+    (world/retire-world! runtime-world))
+  nil)
+
+(defn fork-recovery?
+  "Whether `error` retains an unpublished fork target whose cleanup can be
+   retried with `recover-fork!`. Ordinary evaluation/fork failures return false.
+   Does not perform cleanup or expose the target interpreter."
+  [error]
+  (world/fork-recovery? error))
+
+(defn recover-fork!
+  "Retry cleanup when `fork` failed and also reported a cleanup failure.
+   The exception retains its unpublished target; this operation only retires
+   that target, never repeats the fork or changes the source context. If retry
+   fails, retain the thrown failure and call this function again later."
+  [error]
+  (world/recover-failed-fork! error))
 
 (defn eval-string*
   "Evaluates string `s` in the context of `ctx` (as produced with
@@ -469,10 +541,13 @@
            :val #(fns/contextualize ctx %))))
 
 (defn create-ns
-  "Creates namespace object. Can be used in var metadata."
+  "Creates namespace object. Can be used in var metadata. `:sci/built-in` in
+  `meta` makes it read-only to interpreted code: as a host constructor, this
+  is where that trusted flag comes from (interpreted metadata cannot set or
+  clear it)."
   ([sym] (create-ns sym nil))
   ([sym meta]
-   (sci.lang/->Namespace sym meta)))
+   (sci.lang/->Namespace sym meta (boolean (:sci/built-in meta)))))
 
 (defn parse-string
   "Parses string `s` in the context of `ctx` (as produced with
@@ -777,7 +852,7 @@
   "Adds namespace map `ns-map` named by the symbol `ns-name` to
   `ctx`. Returns mutated context."
   [ctx ns-name ns-map]
-  (swap! (:env ctx) update-in [:namespaces ns-name] merge ns-map)
+  ;; Slots first: the mapping makes the Vars reachable (also to a fork).
   (when (:sci.impl/world ctx)
     (store/with-ctx ctx
       (world/with-active-world
@@ -787,6 +862,7 @@
                             (not (world/registered? (:sci.impl/world ctx) v)))]
            (world/register-var! v (vars/getRawRoot v) (meta v)
                                 (vars/getRawWatches v))))))
+  (swap! (:env ctx) update-in [:namespaces ns-name] merge ns-map)
   ctx)
 
 (defn find-ns

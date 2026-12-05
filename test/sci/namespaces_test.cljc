@@ -98,6 +98,8 @@
   (testing "alias accepts namespace objects"
     (is (= 'clojure.core (eval* "(alias 'c (find-ns 'clojure.core)) (ns-name (get (ns-aliases *ns*) 'c))")))
     (is (= 'my.new.ns (eval* "(alias 'mns (create-ns 'my.new.ns)) (ns-name (get (ns-aliases *ns*) 'mns))"))))
+  (testing "ns-aliases keeps the alias of a removed namespace"
+    (is (= 'removed.ns (eval* "(create-ns 'removed.ns) (alias 'r 'removed.ns) (remove-ns 'removed.ns) (ns-name (get (ns-aliases *ns*) 'r))"))))
   (is (contains? (set (eval* "(clojure.repl/dir-fn 'clojure.string)"))
                  'last-index-of))
   (is (true? (eval* "(def foo-ns (create-ns 'foo)) (def another-foo-ns (create-ns 'foo))
@@ -199,19 +201,27 @@
   (testing "See issue 519, 520, 523"
     (is (eval* "(require '[clojure.string :refer [includes?]]) (nil? (get (ns-publics *ns*) :refer))"))))
 
+(deftest ns-interns-vars-test
+  (testing "ns-interns of clojure.repl returns only vars"
+    (is (eval* "(require 'clojure.repl) (every? var? (vals (ns-interns 'clojure.repl)))"))))
+
 (deftest ns-refers-test
   (is (eval* "(some? (get (ns-refers *ns*) 'inc))"))
   (is (eval* "(def x 1) (nil? (get (ns-refers *ns*) 'x))"))
   (is (eval* "(require '[clojure.string :refer [includes?]]) (some? (get (ns-refers *ns*) 'includes?))"))
   (testing "private vars are not referred"
-    (is (eval* "(every? (fn [[_ v]] (not (:private (meta v)))) (ns-refers *ns*))"))))
+    (is (eval* "(every? (fn [[_ v]] (not (:private (meta v)))) (ns-refers *ns*))")))
+  (testing "a var defined in clojure.core after a call to ns-refers is referred"
+    (is (true? (eval* "(ns-refers *ns*) (in-ns 'clojure.core) (def added-later 1) (in-ns 'user) (contains? (ns-refers 'user) 'added-later)")))))
 
 (deftest ns-map-test
   (is (eval* "(some? (get (ns-map *ns*) 'inc))"))
   #?(:clj (is (eval* "(some? (get (ns-map *ns*) 'String))")))
   (is (eval* "(defn- foo []) (some? (get (ns-map *ns*) 'foo))"))
   (testing "ns-map reflects interned vars shadowing refers"
-    (is (= :foo (eval* "(defn inc [x] :foo) ((get (ns-map *ns*) 'inc) 1)")))))
+    (is (= :foo (eval* "(defn inc [x] :foo) ((get (ns-map *ns*) 'inc) 1)"))))
+  #?(:clj (testing "ns-map reflects interned vars shadowing imports"
+            (is (eval* "(def String 1) (var? (get (ns-map *ns*) 'String))")))))
 
 (deftest ns-unmap-test
   (is (eval* "(def foo 1) (ns-unmap *ns* 'foo) (nil? (resolve 'foo))"))
@@ -238,7 +248,48 @@
                      (intern *ns* 'cake "bar")
                      [resolved cake])))))))
   (testing "unmapping Class and then fully qualifying it"
-    (is (= 'user/String (eval* "(ns-unmap *ns* 'String) `String ;;=> user/String")))))
+    (is (= 'user/String (eval* "(ns-unmap *ns* 'String) `String ;;=> user/String"))))
+  (testing "ns-unmap of a default clojure.core refer removes it from resolve and ns-refers"
+    (is (= [nil nil nil 'other.ns/assoc]
+           (eval* "(ns other.ns) (ns-unmap 'other.ns 'assoc)
+                   [(ns-resolve 'other.ns 'assoc) (get (ns-refers 'other.ns) 'assoc)
+                    (get (ns-map 'other.ns) 'assoc) `assoc]"))))
+  (testing "ns-unmap of a default clojure.core refer leaves clojure.core and other namespaces alone"
+    (is (= [true true]
+           (eval* "(ns other.ns) (ns-unmap 'other.ns 'assoc) (ns user)
+                   [(some? (resolve 'assoc)) (some? (ns-resolve 'clojure.core 'assoc))]"))))
+  (testing "refer after ns-unmap of a default clojure.core refer brings it back"
+    (is (eval* "(ns other.ns) (ns-unmap 'other.ns 'assoc) (refer 'clojure.core :only '[assoc])
+                (= #'clojure.core/assoc (resolve 'assoc) (get (ns-refers 'other.ns) 'assoc))"))
+    (is (eval* "(ns other.ns) (ns-unmap 'other.ns 'assoc) (refer 'clojure.core)
+                (= #'clojure.core/assoc (resolve 'assoc) (get (ns-refers 'other.ns) 'assoc))")))
+  (testing "ns-unmap of a clojure.core var brought back by refer :only removes it again"
+    (is (nil? (eval* "(ns other.ns) (ns-unmap 'other.ns 'assoc) (refer 'clojure.core :only '[assoc])
+                      (ns-unmap 'other.ns 'assoc) (resolve 'assoc)"))))
+  (testing "ns-unmap of a def that shadows clojure.core leaves the name unresolved"
+    (is (nil? (eval* "(ns other.ns) (def assoc 1) (ns-unmap 'other.ns 'assoc) (resolve 'assoc)"))))
+  (testing "refer clojure.core with :exclude refers the unmapped vars again, except the excluded ones"
+    (is (= [true nil]
+           (eval* "(ns other.ns) (ns-unmap 'other.ns 'assoc) (ns-unmap 'other.ns 'dissoc)
+                   (refer 'clojure.core :exclude '[dissoc])
+                   [(some? (resolve 'assoc)) (resolve 'dissoc)]")))))
+
+(deftest ns-refers-refer-clojure-exclude-test
+  (testing ":refer-clojure :exclude leaves the excluded vars out of ns-refers and ns-map"
+    (is (= [nil nil nil true]
+           (eval* "(ns foo (:refer-clojure :exclude [zero?]))
+                   [(get (ns-refers 'foo) 'zero?) (get (ns-map 'foo) 'zero?) (resolve 'zero?)
+                    (some? (get (ns-refers 'foo) 'inc))]"))))
+  (testing "an excluded clojure.core macro is an unresolved symbol"
+    (is (thrown-with-msg? #?(:cljd cljd.core/ExceptionInfo :clj Exception :cljs js/Error) #"Unable to resolve symbol: fn"
+                          (eval* "(ns foo (:refer-clojure :exclude [fn])) ((fn [] 1))")))
+    (is (thrown-with-msg? #?(:cljd cljd.core/ExceptionInfo :clj Exception :cljs js/Error) #"Unable to resolve symbol: fn"
+                          (eval* "(ns foo) (ns-unmap 'foo 'fn) ((fn [] 1))")))
+    (is (= [1 2] (eval* "(ns foo (:refer-clojure :exclude [fn do])) (defn f [] 1) [(f) (do 2)]"))))
+  (testing ":refer-clojure :rename lists the new name in ns-refers"
+    (is (= [nil true]
+           (eval* "(ns foo (:refer-clojure :rename {zero? z?}))
+                   [(get (ns-refers 'foo) 'zero?) (some? (get (ns-refers 'foo) 'z?))]")))))
 
 (deftest find-var-test
   (is (eval* "(= #'clojure.core/map (find-var 'clojure.core/map))"))
@@ -389,7 +440,10 @@ bar/bar"}
                 alength
                 #?(:clj var-get)
                 #?(:clj var-set)
-                compare-and-set!]
+                compare-and-set!
+                clojure.core/req!
+                clojure.core/some-vals
+                clojure.core/selector]
             :when v]
       (is (true? (eval* (str/replace "(string? (:doc (meta #'{{v}})))" "{{v}}" (str v)))) v)))
   (testing "All documented public vars in Clojure should also have a docstring if present in SCI")

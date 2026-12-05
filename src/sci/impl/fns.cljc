@@ -2,13 +2,15 @@
   {:no-doc true}
   (:require
    [sci.impl.macros :as macros]
+   [sci.impl.lazy-seq :as lazyseq]
    [sci.impl.types :as types]
    [sci.impl.utils :as utils :refer [recur]]
    [sci.impl.world :as world])
   #?(:cljs (:require-macros [sci.impl.fns :refer [context-wrapper
                                                   gen-fn wrap-this-as]]))
   #?@(:cljd []
-      :clj [(:import [java.util Collections Map WeakHashMap])]))
+      :clj [(:import [java.util Collections Map WeakHashMap]
+                      [java.lang.ref WeakReference])]))
 
 #?(:cljd nil :clj (set! *warn-on-reflection* true))
 
@@ -30,23 +32,37 @@
      :cljs (.set interpreted-functions f info))
   f)
 
+(defn- metadata-reference [value]
+  ;; JVM WeakHashMap can retain a stale entry's value until its next access,
+  ;; so metadata must not strongly retain an original closure or its world.
+  ;; JS WeakMap and Dart Expando use ephemeron associations instead: these
+  ;; metadata thunks are retained only while their function key remains live.
+  #?(:cljd (fn [] value)
+     :clj (WeakReference. value)
+     :cljs (fn [] value)))
+
+(defn- referenced-value [reference]
+  (when reference
+    #?(:cljd (reference)
+       :clj (.get ^WeakReference reference)
+       :cljs (reference))))
+
 (defn interpreted-fn
   "Mark an SCI-interpreted function so a public evaluation boundary can bind
   it to the world from which the host obtained it."
-  ([f]
-   (interpreted-fn f nil))
-  ([f shape]
-   (register-function! f {:shape shape})))
+  [f shape]
+  (register-function! f {:shape shape}))
 
 (defmacro context-wrapper [shape ctx original]
   (let [fixed-clause
         (fn [n]
           (let [args (vec (repeatedly n gensym))]
             `(~args
-              (contextualize
-               ~ctx
-               (world/call-with-context
-                ~ctx (fn [] (~original ~@args)))))))
+              (let [selected# (world/active-ctx ~ctx)]
+                (contextualize
+                 selected#
+                 (world/call-with-context
+                  selected# (fn [] (~original ~@args))))))))
         fixed-wrapper
         `(fn ~@(map fixed-clause (range 21)))
         variadic-wrapper
@@ -55,10 +71,11 @@
                 more (gensym "more")]
             `(fn ~@(map fixed-clause (range required))
                  ([~@args & ~more]
-                  (contextualize
-                   ~ctx
-                   (world/call-with-context
-                    ~ctx (fn [] (apply ~original ~@args ~more))))))))]
+                  (let [selected# (world/active-ctx ~ctx)]
+                    (contextualize
+                     selected#
+                     (world/call-with-context
+                      selected# (fn [] (apply ~original ~@args ~more)))))))))]
     `(if-let [required# (:variadic ~shape)]
        (case #?(:cljd required# :clj (int required#) :cljs required#)
          ~@(mapcat (fn [n] [n (variadic-wrapper n)]) (range 21))
@@ -66,10 +83,11 @@
                          {:required-arity required#})))
        (if (:fixed-many? ~shape)
          (fn [& args#]
-           (contextualize
-            ~ctx
-            (world/call-with-context
-             ~ctx (fn [] (apply ~original args#)))))
+           (let [selected# (world/active-ctx ~ctx)]
+             (contextualize
+              selected#
+              (world/call-with-context
+               selected# (fn [] (apply ~original args#))))))
          ~fixed-wrapper))))
 
 (declare contextualize)
@@ -77,16 +95,19 @@
 (defn- contextualize-function [ctx value info]
   (let [target (:sci.impl/world ctx)]
     (if (and (map? info)
-             (identical? target (:world info)))
+             (identical? target (referenced-value (:world-ref info))))
       value
-      (let [original (or (:original info) value)
+      (let [original (or (referenced-value (:original-ref info)) value)
             wrapped (with-meta
                       (context-wrapper (:shape info) ctx original)
                       (meta value))]
         (register-function! wrapped
-                            {:original original
+                            {:original-ref (metadata-reference original)
                              :shape (:shape info)
-                             :world target})))))
+                             ;; JVM WeakHashMap only expunges stale keys on a
+                             ;; later access. Its metadata must not keep a
+                             ;; discarded world alive while awaiting that.
+                             :world-ref (metadata-reference target)})))))
 
 (defn contextualize
   "Bind an interpreted function result to `ctx` for direct host invocation.
@@ -102,6 +123,9 @@
       (cond
         info
         (contextualize-function ctx value info)
+
+        (satisfies? lazyseq/ISequenceData value)
+        (lazyseq/contextualize ctx value contextualize)
 
         (vector? value)
         (with-meta (mapv #(contextualize ctx %) value) (meta value))
@@ -131,6 +155,9 @@
         (list? value)
         (with-meta (apply list (map #(contextualize ctx %) value))
           (meta value))
+
+        (seq? value)
+        (lazyseq/contextualize ctx value contextualize)
 
         :else value))))
 
@@ -166,7 +193,7 @@
                      invoke-form
                      `(let [~@(when forkable?
                                 ['interrupt-fn (list :interrupt-fn 'active-ctx)])
-                            ~'invoc-array (when-not (zero? ~'invoc-size)
+                            ~'invoc-array (when-not (nil? ~'invoc-size)
                                             #?(:cljd (#/(List/filled dynamic) ~'invoc-size nil)
                                                :default (object-array ~'invoc-size)))]
                         (when ~'enclosed->invocation
@@ -205,7 +232,7 @@
                      invoke-form
                      `(let [~@(when forkable?
                                 ['interrupt-fn (list :interrupt-fn 'active-ctx)])
-                            ~'invoc-array (when-not (zero? ~'invoc-size)
+                            ~'invoc-array (when-not (nil? ~'invoc-size)
                                             #?(:cljd (#/(List/filled dynamic) ~'invoc-size nil)
                                                :default (object-array ~'invoc-size)))]
                         (when ~'enclosed->invocation
@@ -233,7 +260,7 @@
                          `(let [~'active-ctx (world/active-ctx ~'ctx)]
                             ~invoke-form)
                          invoke-form))))))]
-     `(if (:sci.impl/world ~'ctx)
+     `(if ~'forkable?
         ~(emit true)
         ~(emit false)))))
 
@@ -253,7 +280,7 @@
     body
     invoc-size
     nsm vararg-idx
-    #?(:cljs this-as-idx)]
+    #?(:cljs this-as-idx) forkable?]
    (let [
          f (if vararg-idx
              (case #?(:cljd fixed-arity
@@ -308,8 +335,7 @@
                ;; ClojureDart's `case` emitter expects a `let`-shaped default;
                ;; keeping the mode dispatch inside it also avoids duplicating
                ;; this test on every invocation.
-               (let [forkable? (:sci.impl/world ctx)]
-                 (if forkable?
+               (if forkable?
                    (let [recur# recur]
                      (fn arity-many [& args]
                        (let [active-ctx (world/active-ctx ctx)]
@@ -317,7 +343,7 @@
                           active-ctx
                           (fn []
                             (let [interrupt-fn# (:interrupt-fn active-ctx)
-                                  invoc-array (when-not (zero? invoc-size)
+                                  invoc-array (when-not (nil? invoc-size)
                                                 #?(:cljd (#/(List/filled dynamic) invoc-size nil)
                                                    :default (object-array invoc-size)))]
                               (when enclosed->invocation
@@ -337,7 +363,7 @@
                    (let [recur# recur
                          interrupt-fn# (:interrupt-fn ctx)]
                      (fn arity-many [& args]
-                       (let [invoc-array (when-not (zero? invoc-size)
+                       (let [invoc-array (when-not (nil? invoc-size)
                                            #?(:cljd (#/(List/filled dynamic) invoc-size nil)
                                               :default (object-array invoc-size)))]
                          (when enclosed->invocation
@@ -353,10 +379,12 @@
                            (let [ret (types/eval body ctx invoc-array)]
                              (if (identical? recur# ret)
                                (recur)
-                               ret))))))))))]
-     (interpreted-fn f {:variadic (when vararg-idx fixed-arity)
-                        :fixed-many? (and (nil? vararg-idx)
-                                          (> fixed-arity 20))}))))
+                                    ret)))))))))]
+     (if forkable?
+       (interpreted-fn f {:variadic (when vararg-idx fixed-arity)
+                          :fixed-many? (and (nil? vararg-idx)
+                                            (> fixed-arity 20))})
+       f))))
 
 (defn multi-arity-dispatch
   "Returns the fn for a multi-arity fn*. fixed-fns is an array of the fixed
@@ -364,28 +392,37 @@
   variadic-fn takes every arg count from variadic-min up."
   [fixed-fns variadic-fn variadic-min fn-name macro?]
   (let [fixed-cnt (alength #?(:cljd ^List fixed-fns :default ^objects fixed-fns))
-        lookup (fn [arg-count]
-                 (let [f (when (< arg-count fixed-cnt)
-                           (aget #?(:cljd ^List fixed-fns :default ^objects fixed-fns) arg-count))]
-                   (if (nil? f)
-                     (if (and (not (nil? variadic-fn))
-                              (>= arg-count variadic-min))
-                       variadic-fn
-                       (throw (new #?(:cljd Exception
-                                      :clj Exception
-                                      :cljs js/Error)
-                                   (let [actual-count (if macro? (- arg-count 2)
-                                                          arg-count)]
-                                     (str "Cannot call " fn-name " with " actual-count " arguments")))))
-                     f)))]
+        find-fn (fn [arg-count]
+                  (let [f (when (< arg-count fixed-cnt)
+                            (aget #?(:cljd ^List fixed-fns :default ^objects fixed-fns) arg-count))]
+                    (if (nil? f)
+                      (when (and (not (nil? variadic-fn))
+                                 (>= arg-count variadic-min))
+                        variadic-fn)
+                      f)))
+        no-arity (fn [& args]
+                   (throw (new #?(:cljd Exception
+                                  :clj Exception
+                                  :cljs js/Error)
+                               (let [arg-count (count args)
+                                     actual-count (if macro? (- arg-count 2)
+                                                      arg-count)]
+                                 (str "Cannot call " fn-name " with " actual-count " arguments")))))
+        arity-fn (fn [arg-count]
+                   (or (find-fn arg-count) no-arity))
+        f0 (arity-fn 0)
+        f1 (arity-fn 1)
+        f2 (arity-fn 2)
+        f3 (arity-fn 3)
+        f4 (arity-fn 4)]
     (fn multi-arity
-      ([] ((lookup 0)))
-      ([a] ((lookup 1) a))
-      ([a b] ((lookup 2) a b))
-      ([a b c] ((lookup 3) a b c))
-      ([a b c d] ((lookup 4) a b c d))
+      ([] (f0))
+      ([a] (f1 a))
+      ([a b] (f2 a b))
+      ([a b c] (f3 a b c))
+      ([a b c d] (f4 a b c d))
       ([a b c d & more]
-       (apply (lookup (+ 4 (count more))) a b c d more)))))
+       (apply (or (find-fn (+ 4 (count more))) no-arity) a b c d more)))))
 
 ;;;; Macros
 

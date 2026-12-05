@@ -1,8 +1,10 @@
 (ns sci.test-runner
   (:require
    [cljs.test]
+   [sci.clojure-destructure-test]
    [sci.core-protocols-test]
    [sci.core-test]
+   [sci.cold-retirement-test]
    [sci.defrecords-and-deftype-test]
    [sci.destructure-test]
    [sci.error-test]
@@ -11,6 +13,13 @@
    [sci.impl.binding-array-refactor-test]
    [sci.interop-test]
    [sci.io-test]
+   [sci.interrupt-managed-test]
+   [sci.lazy-seq-test]
+   [sci.managed-reduce-test]
+   [sci.lazy-producers-test]
+   [sci.lazy-foreign-input-test]
+   [sci.world-retirement-test]
+   [sci.syntax-test]
    [sci.js-test]
    [sci.multimethods-test]
    [sci.namespaces-test]
@@ -48,11 +57,19 @@
   (cljs.test/run-tests
    'sci.core-protocols-test
    'sci.core-test
+   'sci.cold-retirement-test
    'sci.destructure-test
    'sci.error-test
    'sci.hierarchies-test
    'sci.interop-test
    'sci.io-test
+   'sci.interrupt-managed-test
+   'sci.lazy-seq-test
+   'sci.managed-reduce-test
+   'sci.lazy-producers-test
+   'sci.lazy-foreign-input-test
+   'sci.world-retirement-test
+   'sci.syntax-test
    'sci.js-test
    'sci.multimethods-test
    'sci.namespaces-test
