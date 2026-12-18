@@ -12,6 +12,13 @@ SCI is used in [babashka](https://github.com/babashka/babashka),
 
 ## Unreleased
 
+- `merge-opts` keeps the context's `clojure.core/global-hierarchy` and
+  `*loaded-libs*` Vars instead of creating new ones: a `derive` and the
+  loaded libs survive it (the loaded libs also count the namespaces the
+  environment had, as before). In a forkable lineage, which keeps every Var
+  it registers for its lifetime, repeated `merge-opts` calls no longer add
+  two Vars and a ref each.
+
 ## 0.15.60-replikativ.3
 
 Fork and retirement now visit built-in lazy caches with realizations in the

@@ -2381,6 +2381,28 @@
     (is (= 2 (sci/eval-string* ctx "#?(:clj 1 :cljs 2)")))
     (is (= 2 (sci/eval-string* (sci/merge-opts ctx {}) "#?(:clj 1 :cljs 2)")))))
 
+(deftest merge-opts-keeps-hierarchy-and-loaded-libs-test
+  (doseq [runtime-mode [:standard :forkable]]
+    (testing (str "global-hierarchy and *loaded-libs* survive merge-opts in " runtime-mode " mode")
+      (let [ctx (sci/init {:runtime-mode runtime-mode
+                           :namespaces {'foo.bar {'x 1}}})
+            hierarchy-var #(sci/eval-string* % "(var clojure.core/global-hierarchy)")
+            before (hierarchy-var ctx)]
+        (sci/eval-string* ctx "(derive ::circle ::shape) (require 'foo.bar)")
+        (let [ctx2 (sci/merge-opts ctx {:namespaces {'baz {'y 2}}})]
+          (is (true? (sci/eval-string* ctx2 "(isa? :user/circle :user/shape)")))
+          (is (identical? before (hierarchy-var ctx2)))
+          (is (true? (sci/eval-string* ctx2 "(contains? (loaded-libs) 'foo.bar)")))
+          (is (true? (sci/eval-string* ctx2 "(contains? (loaded-libs) 'clojure.core)")))
+          (is (= 2 (sci/eval-string* ctx2 "(require 'baz) baz/y"))))
+        (when (= :forkable runtime-mode)
+          (testing "a fork's merge-opts keeps the fork's hierarchy"
+            (let [child (sci/fork ctx)]
+              (sci/eval-string* child "(derive ::square ::shape)")
+              (let [child2 (sci/merge-opts child {:namespaces {'qux {'z 3}}})]
+                (is (true? (sci/eval-string* child2 "(isa? :user/square :user/shape)")))
+                (is (false? (sci/eval-string* ctx "(isa? :user/square :user/shape)")))))))))))
+
 (deftest merge-opts-preserves-permissions-test
   (doseq [runtime-mode [:standard :forkable]]
     (testing (str "permissions survive merge-opts in " runtime-mode " mode")
