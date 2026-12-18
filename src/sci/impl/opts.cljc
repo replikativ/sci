@@ -62,6 +62,17 @@
            (world/register-var! v (vars/getRawRoot v) (meta v)
                                 (vars/getRawWatches v))))))))
 
+(defn- add-loaded-libs!
+  "Add `syms` to `ctx`'s loaded libs: the ref `loaded-libs` (the
+   `*loaded-libs*` Var) holds in `ctx`'s world."
+  [ctx loaded-libs syms]
+  (let [add! #(let [libs (deref loaded-libs)]
+                #?(:clj (dosync (alter libs into syms))
+                   :default (swap! libs into syms)))]
+    (if (:sci.impl/world ctx)
+      (store/with-ctx ctx (world/with-active-world ctx add!))
+      (add!))))
+
 (defn- normalize-runtime-mode [mode]
   (let [mode (or mode :standard)]
     (when-not (#{:standard :forkable} mode)
@@ -77,11 +88,15 @@
 
 (defn init-env! [env aliases namespaces classes raw-classes imports
                  load-fn #?(:cljs async-load-fn) #?(:cljs js-libs) ns-aliases]
-  ;; returns the `*loaded-libs*` Var this call installed
+  ;; returns the `*loaded-libs*` Var of the environment: an environment that
+  ;; has `global-hierarchy` and `*loaded-libs*` keeps them (`merge-opts`), so
+  ;; a derive or a loaded lib survives it and a forkable lineage registers
+  ;; no new handle per call
   (-> (swap! env (fn [env]
                (let [env #?(:clj (if (instance? Env env) env (map->Env env))
                             :default (or env {}))
                      env-nss (:namespaces env)
+                     core (get env-nss 'clojure.core)
                      namespaces (merge-with merge
                                             (or
                                              ;; either the env has already got namespaces
@@ -97,11 +112,13 @@
                                             ;; no hierarchies on cljd, like the host
                                             #?@(:cljd []
                                                 :default ['global-hierarchy
-                                                          (utils/new-var 'global-hierarchy (make-hierarchy)
-                                                                         {:ns utils/clojure-core-ns})])
-                                            '*loaded-libs* (namespaces/loaded-libs**
-                                                            (concat (keys env-nss)
-                                                                    namespace-syms))))
+                                                          (or (get core 'global-hierarchy)
+                                                              (utils/new-var 'global-hierarchy (make-hierarchy)
+                                                                             {:ns utils/clojure-core-ns}))])
+                                            '*loaded-libs* (or (get core '*loaded-libs*)
+                                                               (namespaces/loaded-libs**
+                                                                (concat (keys env-nss)
+                                                                        namespace-syms)))))
                      imports (if-let [env-imports (:imports env)]
                                (merge env-imports imports)
                                imports)
@@ -404,4 +421,7 @@
                    :sci.impl/primary? (:sci.impl/primary? ctx)
                    :main-thread-id (:main-thread-id ctx))]
     (register-vars! ctx loaded-libs)
+    ;; the kept `*loaded-libs*` also counts the namespaces the environment had
+    (when (identical? loaded-libs (get-in env [:namespaces 'clojure.core '*loaded-libs*]))
+      (add-loaded-libs! ctx loaded-libs (keys (:namespaces env))))
     ctx))
