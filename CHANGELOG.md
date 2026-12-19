@@ -12,6 +12,16 @@ SCI is used in [babashka](https://github.com/babashka/babashka),
 
 ## Unreleased
 
+## 0.15.60-replikativ.4
+
+A fork of a forkable world no longer redoes work that depends only on the
+lineage's registry: the fork plan is computed once per registry state and
+shared by the lineage, the cells are copied into a plain array, and values
+of exact immutable classes and compiled fn classes skip the forker's memo
+(without a host `:fork-fn` or `Forkable` extensions). A fork of a context
+with about 1150 vars takes about 43 µs instead of about 330 µs
+([#4](https://github.com/replikativ/sci/pull/4)).
+
 ## 0.15.60-replikativ.3
 
 Fork and retirement now visit built-in lazy caches with realizations in the
