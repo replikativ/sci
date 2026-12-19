@@ -239,22 +239,24 @@
                          clojure.lang.MapEntry clojure.lang.PersistentQueue))))
 
 #?(:clj
-   (def ^:private ^java.lang.ClassValue compiled-fn-class
-     ;; a class shaped as Clojure's compiler emits an fn: final, directly
-     ;; extending AFunction or RestFn (no proxy, gen-class, reify or deftype
-     ;; can be), and implementing no interface but IFn's primitive ones. A
-     ;; class written in another language of that shape and implementing
-     ;; Forkable, Future, Closeable, Iterator, … fails the last test; the
-     ;; affine checks name either interfaces or classes that cannot
-     ;; directly extend AFunction.
-     (proxy [java.lang.ClassValue] []
-       (computeValue [^Class c]
-         (boolean (and (java.lang.reflect.Modifier/isFinal (.getModifiers c))
-                       (let [super (.getSuperclass c)]
-                         (or (identical? super clojure.lang.AFunction)
-                             (identical? super clojure.lang.RestFn)))
-                       (every? #(.startsWith (.getName ^Class %) "clojure.lang.IFn$")
-                               (.getInterfaces c))))))))
+   (defn- compiled-fn-class?
+     "Whether `c` is shaped as Clojure's compiler emits an fn: final, directly
+      extending AFunction or RestFn (no proxy, gen-class, reify or deftype can
+      be), and implementing no interface but IFn's primitive ones. A class
+      written in another language of that shape and implementing Forkable,
+      Future, Closeable, Iterator, … fails the last test; the affine checks
+      name either interfaces or classes that cannot directly extend
+      AFunction."
+     [^Class c]
+     (and (java.lang.reflect.Modifier/isFinal (.getModifiers c))
+          (let [super (.getSuperclass c)]
+            (or (identical? super clojure.lang.AFunction)
+                (identical? super clojure.lang.RestFn)))
+          (let [is (.getInterfaces c)]
+            (loop [i 0]
+              (or (== i (alength is))
+                  (and (.startsWith (.getName ^Class (aget is i)) "clojure.lang.IFn$")
+                       (recur (inc i)))))))))
 
 #?(:clj
    (defn- plain-value?
@@ -263,7 +265,7 @@
      (or (nil? value)
          (let [c (class value)]
            (or (.contains ^java.util.Set plain-classes c)
-               (.get compiled-fn-class c))))))
+               (compiled-fn-class? c))))))
 
 #?(:clj
    (defn- memoized-forker [fallback]
