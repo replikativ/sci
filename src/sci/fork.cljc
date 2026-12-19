@@ -223,6 +223,49 @@
       :else value)))
 
 #?(:clj
+   (def ^:private plain-classes
+     ;; the exact classes default-fork-value returns as they are; a subclass
+     ;; or another class of the same interfaces (Iterate, Cycle, a proxy) may
+     ;; be affine and is decided by default-fork-value
+     (java.util.HashSet.
+      ^java.util.Collection
+      (vector String clojure.lang.Keyword clojure.lang.Symbol Long Double Integer
+                         Boolean clojure.lang.Ratio java.math.BigInteger java.math.BigDecimal
+                         clojure.lang.BigInt Character java.util.UUID java.util.regex.Pattern
+                         clojure.lang.PersistentArrayMap clojure.lang.PersistentHashMap
+                         clojure.lang.PersistentTreeMap clojure.lang.PersistentVector
+                         clojure.lang.PersistentHashSet clojure.lang.PersistentTreeSet
+                         clojure.lang.PersistentList clojure.lang.PersistentList$EmptyList
+                         clojure.lang.MapEntry clojure.lang.PersistentQueue))))
+
+#?(:clj
+   (def ^:private ^java.lang.ClassValue compiled-fn-class
+     ;; a class shaped as Clojure's compiler emits an fn: final, directly
+     ;; extending AFunction or RestFn (no proxy, gen-class, reify or deftype
+     ;; can be), and implementing no interface but IFn's primitive ones. A
+     ;; class written in another language of that shape and implementing
+     ;; Forkable, Future, Closeable, Iterator, … fails the last test; the
+     ;; affine checks name either interfaces or classes that cannot
+     ;; directly extend AFunction.
+     (proxy [java.lang.ClassValue] []
+       (computeValue [^Class c]
+         (boolean (and (java.lang.reflect.Modifier/isFinal (.getModifiers c))
+                       (let [super (.getSuperclass c)]
+                         (or (identical? super clojure.lang.AFunction)
+                             (identical? super clojure.lang.RestFn)))
+                       (every? #(.startsWith (.getName ^Class %) "clojure.lang.IFn$")
+                               (.getInterfaces c))))))))
+
+#?(:clj
+   (defn- plain-value?
+     "A value `default-fork-value` returns unchanged, decided by its exact class."
+     [value]
+     (or (nil? value)
+         (let [c (class value)]
+           (or (.contains ^java.util.Set plain-classes c)
+               (.get compiled-fn-class c))))))
+
+#?(:clj
    (defn- memoized-forker [fallback]
      (let [memo (java.util.IdentityHashMap.)
            ;; Direct protocol implementations cover the normal deftype and
@@ -230,8 +273,16 @@
            ;; every Var root. Preserve extend-type support when it is in use.
            extended? (boolean (seq (extenders Forkable)))]
        (fn [value]
-         (if (.containsKey memo value)
+         (cond
+           ;; values default-fork-value returns as they are; only a host
+           ;; fallback or an extension of Forkable could claim them
+           (and (nil? fallback) (not extended?) (plain-value? value))
+           value
+
+           (.containsKey memo value)
            (.get memo value)
+
+           :else
            (let [forked
                  (if (or (instance? sci.fork.Forkable value)
                          (and extended? (satisfies? Forkable value)))
