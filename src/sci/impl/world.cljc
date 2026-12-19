@@ -47,6 +47,9 @@
     (`identity`). Var copiers installed through `:fork-fns` are host code
     with the same rule.
   - The namespace environment snapshot: a deref of the env atom.
+  - The fork plan (`fork-plan`): computed before the copy section; only a
+    registry change racing the fork recomputes it inside: pure allocation
+    and identity hashing of the registry's handles.
   - Retirement (`retire-world!`) is not inside a copy: it takes the slot
     read lock, so it waits for a copy in progress (and a copy for it); its
     cache hooks (`IWorldCache`) only drop private entries.
@@ -75,7 +78,8 @@
 ;; `in-flight` counts evaluations and host accesses inside the world; a
 ;; retired world is cleared (cells, retained caches) when it drops to zero.
 (deftype DenseWorld [cells-holder registry gate slot-gate publish-gate
-                     persistent? open? retirement in-flight lazy-caches])
+                     persistent? open? retirement in-flight lazy-caches
+                     fork-plan])
 
 (defprotocol IForkableWorldCache
   (-fork-world-cache! [owner source target]
@@ -203,6 +207,27 @@
      (if (identical? old (cells-get cells slot))
        (do (cells-set! cells slot new) true)
        false)))
+
+(defn- copy-of-cells
+  "A new array of `n` cells: the first `logical-n` slots of `source` (absent
+   past its end), absent after them. Only inside a copy section, which
+   excludes every writer of `source`, and before the result is published:
+   so the JVM fills a plain array, and the array's final field publishes
+   its contents with it."
+  [source n logical-n]
+  #?(:clj
+     (let [^AtomicReferenceArray source source
+           n (int n)
+           available (min (int logical-n) (.length source))
+           a (object-array n)]
+       (dotimes [i available] (aset a i (.get source i)))
+       (java.util.Arrays/fill a (int available) n absent)
+       (AtomicReferenceArray. a))
+     :default
+     (let [target (new-cells n)]
+       (dotimes [i logical-n]
+         (cells-set! target i (if (< i (cells-length source)) (cells-get source i) absent)))
+       target)))
 
 (defn- current-cells [^DenseWorld world]
   @(.-cells-holder world))
@@ -374,7 +399,9 @@
                        (js/FinalizationRegistry. (fn [ref] (.delete refs ref))))}))
      :cljd nil))
 
-(defn- dense-world [cells registry persistent?]
+(defn- dense-world
+  ([cells registry persistent?] (dense-world cells registry persistent? (volatile! nil)))
+  ([cells registry persistent? plan-holder]
   (DenseWorld.
    (volatile! cells)
    registry
@@ -385,7 +412,10 @@
    (volatile! true)
    (atom nil)
    #?(:clj (java.util.concurrent.atomic.AtomicLong.) :default (volatile! 0))
-   (delay (new-world-cache-index))))
+   (delay (new-world-cache-index))
+   ;; [registry-state plan]: `fork-plan`'s cache, one holder per lineage
+   ;; (forks share it, as they share the registry)
+   plan-holder)))
 
 (defn new-world []
   (dense-world (new-cells 64)
@@ -1869,6 +1899,51 @@
          (execution/set-binding-scope! state previous-scope)
          (execution/refresh-active-bindings! state))))))
 
+(defn- compute-fork-plan
+  "One pass over the descriptors: the value-fork-fn slots, the host-fork
+   slots, the managed fork slots and the handles. Membership in `:handles`
+   concerns stable handle identity: hashing arbitrary root values could
+   realize managed lazy sequences before fork-value even sees them (and run
+   arbitrary host hash/equals methods). Built once and only read afterwards."
+  [registry-state]
+  (let [handles #?(:clj (IdentityHashMap.) :cljs (js/Set.) :cljd (volatile! []))
+        [value-forks host-fork-slots]
+        (reduce-kv (fn [[vf hf] handle {:keys [value-slot host-fork? value-fork-fn]}]
+                     #?(:clj (.put ^IdentityHashMap handles handle true)
+                        :cljs (.add handles handle)
+                        :cljd (vswap! handles conj handle))
+                     (cond
+                       value-fork-fn [(conj! vf [value-slot value-fork-fn]) hf]
+                       host-fork? [vf (conj! hf value-slot)]
+                       :else [vf hf]))
+                   [(transient []) (transient [])]
+                   (:descriptors registry-state))]
+    {:value-forks (persistent! value-forks)
+     :host-fork-slots (persistent! host-fork-slots)
+     :managed-fork-slots (persistent!
+                          (reduce (fn [acc {:keys [fork-slots]}] (reduce conj! acc fork-slots))
+                                  (transient []) (:managed-descriptors registry-state)))
+     :handles #?(:cljd @handles :default handles)}))
+
+(defn- fork-plan
+  "What a fork of `world` does per descriptor of `registry-state` (the
+   lineage's registry snapshot a copy was cut at): derived from the
+   descriptors alone, so computed once per registry change instead of once
+   per fork. Cached in a holder the lineage shares, as it shares the
+   registry: the entry `[registry-state plan]` is one immutable value read
+   at once and checked by identity, so concurrent forks at most recompute.
+   `fork-world` computes it before the copy section; inside, a registry
+   changed since then recomputes it there (pure allocation, identity
+   hashing, no user code, no wait)."
+  [^DenseWorld world registry-state]
+  (let [cache (.-fork-plan world)
+        [cached plan] @cache]
+    (if (identical? cached registry-state)
+      plan
+      (let [plan (compute-fork-plan registry-state)]
+        (vreset! cache [registry-state plan])
+        plan))))
+
 (defn- copy-cells!
   "Inside the copy section: the source's cells as a new unpublished world
    (sharing the lineage registry) and the registry state they were cut at."
@@ -1877,13 +1952,9 @@
   (let [source (current-cells world)
         registry-state @(.-registry world)
         logical-n (:next-slot registry-state)
-        target (new-cells (max 16 logical-n))]
-    (dotimes [i logical-n]
-      ;; The registry is shared by siblings, but each world's physical array
-      ;; only grows when that world allocates. Sibling-only slots are absent.
-      (cells-set! target i (if (< i (cells-length source))
-                            (cells-get source i)
-                            absent)))
+        ;; The registry is shared by siblings, but each world's physical array
+        ;; only grows when that world allocates. Sibling-only slots are absent.
+        target (copy-of-cells source (max 16 logical-n) logical-n)]
     ;; Descriptor fork fns snapshot SCI-owned mutable state (loaded-libs ref,
     ;; CLJS type data, ClojureDart method tables) or apply host `:fork-fns`
     ;; policy, so they run here, cut with the cells and the environment.
@@ -1891,13 +1962,13 @@
     ;; evaluation or Var metadata: they never block or run user code. They
     ;; establish target-local realizations before host Forkable values see
     ;; the child world.
-    (doseq [[_ {:keys [value-slot value-fork-fn]}] (:descriptors registry-state)
-            :when value-fork-fn
+    (doseq [[value-slot value-fork-fn] (:value-forks (fork-plan world registry-state))
             :when (< value-slot logical-n)
             :let [v (cells-get target value-slot)]
             :when (not (identical? absent v))]
       (cells-set! target value-slot (value-fork-fn v)))
-    [(dense-world target (.-registry world) true) registry-state
+    [(dense-world target (.-registry world) true (.-fork-plan world))
+     registry-state
      ;; Which world-held Futures were done at the cut: the fork policy shares
      ;; those and forks the others as pending-at-the-cut (`sci.fork`).
      #?(:clj (let [done (IdentityHashMap.)]
@@ -1917,39 +1988,24 @@
   [^DenseWorld target-world registry-state fork-value done-at-cut]
   (binding [fork/*done-at-cut* done-at-cut]
   (let [target (current-cells target-world)
-        logical-n (:next-slot registry-state)
-        descriptors (:descriptors registry-state)
-        managed-descriptors (:managed-descriptors registry-state)
-        ;; Membership concerns stable handle identity. Hashing arbitrary root
-        ;; values here can realize managed lazy sequences before fork-value
-        ;; even sees them (and can run arbitrary host hash/equals methods).
-        handles #?(:clj (let [index (IdentityHashMap.)]
-                          (doseq [handle (keys descriptors)]
-                            (.put index handle true))
-                          index)
-                   :cljs (js/Set. (to-array (keys descriptors)))
-                   :cljd (vec (keys descriptors)))
+        logical-n (long (:next-slot registry-state))
+        {:keys [handles host-fork-slots managed-fork-slots]}
+        (fork-plan target-world registry-state)
         handle? (fn [value]
                   #?(:clj (.containsKey ^IdentityHashMap handles value)
                      :cljs (.has handles value)
-                     :cljd (boolean (some #(identical? % value) handles))))]
+                     :cljd (boolean (some #(identical? % value) handles))))
+        fork-slot! (fn [slot handles-kept?]
+                     (when (< (long slot) logical-n)
+                       (let [v (cells-get target slot)]
+                         (when-not (identical? absent v)
+                           (cells-set! target slot
+                                       (if (and handles-kept? (handle? v)) v (fork-value v)))))))]
     (call-with-selected-world
      target-world
      (fn []
-       (doseq [[_ {:keys [value-slot host-fork? value-fork-fn]}]
-               descriptors
-               :when (and host-fork? (nil? value-fork-fn))
-               :when (< value-slot logical-n)
-               :let [v (cells-get target value-slot)]
-               :when (not (identical? absent v))]
-         (cells-set! target value-slot
-                     (if (handle? v) v (fork-value v))))
-       (doseq [{:keys [fork-slots]} managed-descriptors
-               slot fork-slots
-               :when (< slot logical-n)
-               :let [v (cells-get target slot)]
-               :when (not (identical? absent v))]
-         (cells-set! target slot (fork-value v))))))))
+       (doseq [slot host-fork-slots] (fork-slot! slot true))
+       (doseq [slot managed-fork-slots] (fork-slot! slot false)))))))
 
 (defn fork-world
   "Fork `world`. The copy section excludes the source's slot writers and
@@ -1966,6 +2022,9 @@
   ([^DenseWorld world fork-value snapshot-value snapshot-var-meta in-source snapshot-extra]
    (assert-not-copying! world :fork)
    (assert-open! world)
+   ;; outside the copy section, so a registry change since the last fork
+   ;; does not lengthen it (rechecked by identity inside)
+   (fork-plan world @(.-registry world))
    (let [target (volatile! nil)]
      (try
        (with-copying
