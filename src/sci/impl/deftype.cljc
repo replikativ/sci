@@ -130,7 +130,7 @@
     type)
   (-mutate [this k v]
     (if home
-      (world/managed-assoc! home registry value-slot k v)
+      (world/keeping this (world/managed-assoc! home registry value-slot k v))
       (set! ext-map (assoc ext-map k v)))
     v)
 
@@ -237,9 +237,9 @@
                       (do (world/assert-type-usable! type) (types/sci-invoke this a b c d e f g h i j k l m n o p q r s t)))])
 
   types/IBox
-  (getVal [_]
+  (getVal [this]
     (if home
-      (world/managed-value home registry value-slot)
+      (world/keeping this (world/managed-value home registry value-slot))
       ext-map))
 
   #?@(:cljd [types/ICustomType]

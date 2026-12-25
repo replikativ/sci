@@ -502,6 +502,18 @@
     (world/retire-world! runtime-world))
   nil)
 
+(defn release-dropped!
+  "Let go of the values of atoms, delays, promises, multimethods and instances
+   with mutable fields that the host's collector found unreachable, in all
+   contexts related to `ctx` by forking. SCI does this whenever an evaluation
+   ends and while one makes many of them. A host that measures memory calls it
+   between two collections. JVM only; elsewhere, and for a standard context, it
+   does nothing."
+  [ctx]
+  #?(:clj (when-let [^sci.impl.world.DenseWorld world (:sci.impl/world ctx)]
+            (world/reclaim! (.-registry world))))
+  nil)
+
 (defn fork-recovery?
   "Whether `error` retains an unpublished fork target whose cleanup can be
    retried with `recover-fork!`. Ordinary evaluation/fork failures return false.

@@ -85,6 +85,12 @@ This shape combines four useful precedents:
   finish against it. When no evaluation is left in it (counted per world),
   its cells and caches are cleared; the closed world itself stays as the home
   of Vars it defined, so access through them keeps failing as retired.
+- An atom, delay, promise, multimethod or instance with mutable fields keeps its
+  value in the world. On the JVM the value is released in all related worlds
+  once the program has dropped the object everywhere: when an evaluation ends,
+  while one makes many such objects, or at `release-dropped!`. An object that
+  its own value refers to, such as an atom that contains itself, stays until
+  its worlds are gone.
 
 ## Host cooperation
 

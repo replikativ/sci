@@ -57,6 +57,8 @@
     locks are released.
   - Host `IForkableWorldCache` / `IWorldCache` implementations are trusted
     host code under the same rule.
+  - The index of the lineage's worlds (`reclaimer`), in which a copy enters its
+    target before it reads a cell: a WeakHashMap under its own monitor (leaf).
   The locks are blocking and non-fair: waiting under them is acyclic, but
   has no time bound. A fork's copy waits for in-flight slot writes and
   publications (which run no user code), and they wait for the copy."
@@ -64,7 +66,7 @@
             [sci.fork :as fork]
             [sci.impl.execution :as execution])
   #?@(:cljd []
-      :clj [(:import [java.lang.ref WeakReference]
+      :clj [(:import [java.lang.ref ReferenceQueue WeakReference]
                      [java.util IdentityHashMap WeakHashMap]
                      [java.util.concurrent.atomic AtomicReferenceArray]
                      [java.util.concurrent.locks ReentrantReadWriteLock])]))
@@ -77,6 +79,32 @@
 ;; {:retained {owner realization} :done? bool}.
 ;; `in-flight` counts evaluations and host accesses inside the world; a
 ;; retired world is cleared (cells, retained caches) when it drops to zero.
+#?(:clj
+   (defmacro ^:private reachability-fence [owner]
+     (if (some #(= "reachabilityFence" (.getName ^java.lang.reflect.Method %))
+               (.getMethods java.lang.ref.Reference))
+       `(java.lang.ref.Reference/reachabilityFence ~owner)
+       `(locking ~owner nil)))) ; Java 8
+
+(defn keeping
+  "`result`. While that argument is computed, `owner` waits for this call and so
+   counts as reachable. An operation on managed slots needs it: once the JVM no
+   longer sees the owner used, it may collect it although the operation is still
+   running, and `reclaim!` would clear its slots."
+  [owner result]
+  #?(:clj (reachability-fence owner))
+  result)
+
+(defn- new-reclaimer
+  "What `reclaim!` shares in a lineage: the queue of collected owners, a weak
+   index of the worlds, the managed index at its last run, and whether that run
+   has to be repeated."
+  []
+  #?(:clj {:queue (ReferenceQueue.) :worlds (WeakHashMap.) :last (atom 0) :pending (atom false)}
+     :default nil))
+
+(defn- reclaimer [registry] (:reclaimer @registry))
+
 (deftype DenseWorld [cells-holder registry gate slot-gate publish-gate
                      persistent? open? retirement in-flight lazy-caches
                      fork-plan])
@@ -399,27 +427,36 @@
                        (js/FinalizationRegistry. (fn [ref] (.delete refs ref))))}))
      :cljd nil))
 
+(defn- enter-lineage! [registry world]
+  #?(:clj (let [^WeakHashMap worlds (:worlds (reclaimer registry))]
+            (locking worlds (.put worlds world true))))
+  world)
+
 (defn- dense-world
   ([cells registry persistent?] (dense-world cells registry persistent? (volatile! nil)))
   ([cells registry persistent? plan-holder]
-  (DenseWorld.
-   (volatile! cells)
-   registry
-   #?(:cljd nil :clj (ReentrantReadWriteLock.) :cljs nil)
-   #?(:cljd nil :clj (ReentrantReadWriteLock.) :cljs nil)
-   #?(:cljd nil :clj (ReentrantReadWriteLock.) :cljs nil)
-   (volatile! persistent?)
-   (volatile! true)
-   (atom nil)
-   #?(:clj (java.util.concurrent.atomic.AtomicLong.) :default (volatile! 0))
-   (delay (new-world-cache-index))
-   ;; [registry-state plan]: `fork-plan`'s cache, one holder per lineage
-   ;; (forks share it, as they share the registry)
-   plan-holder)))
+   (enter-lineage!
+    registry
+    (DenseWorld.
+     (volatile! cells)
+     registry
+     #?(:cljd nil :clj (ReentrantReadWriteLock.) :cljs nil)
+     #?(:cljd nil :clj (ReentrantReadWriteLock.) :cljs nil)
+     #?(:cljd nil :clj (ReentrantReadWriteLock.) :cljs nil)
+     (volatile! persistent?)
+     (volatile! true)
+     (atom nil)
+     #?(:clj (java.util.concurrent.atomic.AtomicLong.) :default (volatile! 0))
+     (delay (new-world-cache-index))
+     ;; [registry-state plan]: `fork-plan`'s cache, one holder per lineage
+     ;; (forks share it, as they share the registry)
+     plan-holder))))
 
 (defn new-world []
   (dense-world (new-cells 64)
-               (atom {:next-slot 0 :descriptors {} :managed-descriptors []
+               (atom {:next-slot 0 :descriptors {}
+                      ;; {managed-index descriptor}; `reclaim!` drops those of collected owners
+                      :managed-descriptors {} :next-managed 0 :reclaimer (new-reclaimer)
                       :world-caches (new-world-cache-index)})
                false))
 
@@ -574,13 +611,14 @@
       (assert-open! world)))
   world)
 
-(declare reclaim-if-idle!)
+(declare reclaim-if-idle! #?(:clj reclaim!))
 
 (defn- enter-world! [^DenseWorld world]
   #?(:clj (.incrementAndGet ^java.util.concurrent.atomic.AtomicLong (.-in-flight world))
      :default (vswap! (.-in-flight world) inc)))
 
 (defn- leave-world! [^DenseWorld world]
+  #?(:clj (reclaim! (.-registry world)))
   (when (zero? #?(:clj (.decrementAndGet ^java.util.concurrent.atomic.AtomicLong (.-in-flight world))
                   :default (vswap! (.-in-flight world) dec)))
     (when-not @(.-open? world)
@@ -1133,6 +1171,62 @@
                               {:var v})))))))
     nil))
 
+(defn- live-managed-owner? [owner-ref]
+  (or (nil? owner-ref)
+      #?(:cljd true
+         :clj (some? (.get ^WeakReference owner-ref))
+         :cljs (some? (.deref owner-ref)))))
+
+#?(:clj
+   (defn- clear-slots!
+     "Clear `slots` of `world` unless a copy or a resize has it: false then.
+      Never waits, so it is safe whatever locks the caller holds."
+     [^DenseWorld world slots]
+     (let [lock (.readLock ^ReentrantReadWriteLock (.-slot-gate world))]
+       (if (.tryLock lock)
+         (try
+           (let [cells (current-cells world) n (cells-length cells)]
+             (doseq [slot slots :when (< (long slot) n)]
+               (cells-set! cells slot absent))
+             true)
+           (finally (.unlock lock)))
+         false))))
+
+#?(:clj
+   (defn reclaim!
+     "Clear the slots of managed owners (atoms, delays, promises, multimethods,
+      instances with mutable fields) that were collected, in all worlds of the
+      lineage, and forget their descriptors. Without it only a fork would drop
+      them, and a world that is never forked would keep the values of every atom
+      its code let go of. Costs a look at an empty queue when nothing was
+      collected. Never waits: while a world is being copied the descriptors stay
+      for the next call."
+     [registry]
+     (let [{:keys [^ReferenceQueue queue ^WeakHashMap worlds last pending]} (reclaimer registry)]
+       (when (or (.poll queue) @pending)
+         (while (.poll queue))
+         (reset! pending false)
+         (let [{:keys [managed-descriptors next-managed]} @registry
+               dead (into {} (remove (comp live-managed-owner? :owner-ref val)) managed-descriptors)
+               slots (into [] (mapcat :slots) (vals dead))]
+           (reset! last next-managed)
+           ;; A fork that adds a world meanwhile sweeps it itself (`copy-cells!`).
+           (if (every? true? (mapv #(clear-slots! % slots)
+                                   (locking worlds (vec (.keySet worlds)))))
+             ;; no registry lock: its other updates keep these entries' absence
+             (swap! registry update :managed-descriptors #(reduce dissoc % (keys dead)))
+             (reset! pending true))))
+       nil)))
+
+(defn- reclaim-if-due!
+  "While one evaluation makes many owners: `reclaim!` once an eighth as many are
+   new as are alive, so that its cost per owner stays bounded."
+  [registry managed-index]
+  #?(:clj (when (<= (quot (count (:managed-descriptors @registry)) 8)
+                    (- managed-index @(:last (reclaimer registry))))
+            (reclaim! registry))
+     :default nil))
+
 (defn register-managed!
   "Allocate dense slots whose owner carries the returned descriptor directly.
   Managed descriptors contain no owner reference, so an unreachable SCI ref is
@@ -1151,7 +1245,7 @@
                    (let [start (:next-slot @registry)
                          slots (mapv #(+ start %) (range (count values)))
                          fork-slots (mapv #(nth slots %) fork-indexes)
-                         managed-index (count (:managed-descriptors @registry))
+                         managed-index (:next-managed @registry)
                          desc {:kind kind
                                :managed-index managed-index
                                :slots slots
@@ -1161,8 +1255,10 @@
                             (fn [r]
                               (-> r
                                   (assoc :next-slot (+ start (count values)))
-                                  (update :managed-descriptors conj desc))))
+                                  (assoc :next-managed (inc managed-index))
+                                  (assoc-in [:managed-descriptors managed-index] desc))))
                      desc)))]
+      (reclaim-if-due! registry (:managed-index desc))
       (ensure-capacity! world (:next-slot @registry))
       (with-cells-read-lock
         world
@@ -1175,7 +1271,7 @@
   owner is never retained strongly by the lineage registry."
   [registry managed-index owner]
   (let [owner-ref #?(:cljd nil
-                     :clj (WeakReference. owner)
+                     :clj (WeakReference. owner ^ReferenceQueue (:queue (reclaimer registry)))
                      :cljs (when (exists? js/WeakRef) (js/WeakRef. owner)))]
     (when owner-ref
       (with-registry-lock
@@ -1185,18 +1281,12 @@
                 owner-ref)))
     owner))
 
-(defn- live-managed-owner? [owner-ref]
-  (or (nil? owner-ref)
-      #?(:cljd true
-         :clj (some? (.get ^WeakReference owner-ref))
-         :cljs (some? (.deref owner-ref)))))
-
 (defn- retirement-cache-owners [^DenseWorld world]
   (let [legacy (keep (fn [{:keys [owner-ref]}]
                        #?(:cljd nil
                           :clj (when owner-ref (.get ^WeakReference owner-ref))
                           :cljs (when owner-ref (.deref owner-ref))))
-                     (:managed-descriptors @(.-registry world)))
+                     (vals (:managed-descriptors @(.-registry world))))
         seen #?(:clj (IdentityHashMap.) :cljs (js/Set.) :cljd nil)]
     (into []
           (filter (fn [owner]
@@ -1323,14 +1413,18 @@
         (throw (fork-cleanup-failure fork-error cleanup-error recovery-world error)))))
   nil)
 
-(defn- sweep-managed! [^DenseWorld world]
-  (let [cells (current-cells world)]
-    (doseq [{:keys [owner-ref slots]}
-            (:managed-descriptors @(.-registry world))
-            :when (not (live-managed-owner? owner-ref))
-            slot slots
-            :when (< slot (cells-length cells))]
-      (cells-set! cells slot absent))))
+(defn- sweep-managed!
+  "Clear the slots of collected owners in `worlds`, by the descriptors of
+   `registry-state`."
+  [registry-state worlds]
+  (reduce-kv (fn [_ _ {:keys [owner-ref slots]}]
+               (when-not (live-managed-owner? owner-ref)
+                 (doseq [world worlds
+                         :let [cells (current-cells world)]
+                         slot slots
+                         :when (< slot (cells-length cells))]
+                   (cells-set! cells slot absent))))
+             nil (:managed-descriptors registry-state)))
 
 (defn managed-value
   "Read a self-described managed slot in the active related world, falling
@@ -1922,7 +2016,7 @@
      :host-fork-slots (persistent! host-fork-slots)
      :managed-fork-slots (persistent!
                           (reduce (fn [acc {:keys [fork-slots]}] (reduce conj! acc fork-slots))
-                                  (transient []) (:managed-descriptors registry-state)))
+                                  (transient []) (vals (:managed-descriptors registry-state))))
      :handles #?(:cljd @handles :default handles)}))
 
 (defn- fork-plan
@@ -1948,13 +2042,18 @@
   "Inside the copy section: the source's cells as a new unpublished world
    (sharing the lineage registry) and the registry state they were cut at."
   [^DenseWorld world]
-  (sweep-managed! world)
-  (let [source (current-cells world)
+  (let [;; In the lineage's index before the registry is read: see the sweep below.
+        ^DenseWorld target-world (dense-world (new-cells 0) (.-registry world) true (.-fork-plan world))
+        source (current-cells world)
         registry-state @(.-registry world)
         logical-n (:next-slot registry-state)
         ;; The registry is shared by siblings, but each world's physical array
         ;; only grows when that world allocates. Sibling-only slots are absent.
         target (copy-of-cells source (max 16 logical-n) logical-n)]
+    (vreset! (.-cells-holder target-world) target)
+    ;; After the target's cells are in place: a concurrent `reclaim!` either
+    ;; clears them, or found the target empty and its owners are dead here too.
+    (sweep-managed! registry-state [world target-world])
     ;; Descriptor fork fns snapshot SCI-owned mutable state (loaded-libs ref,
     ;; CLJS type data, ClojureDart method tables) or apply host `:fork-fns`
     ;; policy, so they run here, cut with the cells and the environment.
@@ -1967,7 +2066,7 @@
             :let [v (cells-get target value-slot)]
             :when (not (identical? absent v))]
       (cells-set! target value-slot (value-fork-fn v)))
-    [(dense-world target (.-registry world) true (.-fork-plan world))
+    [target-world
      registry-state
      ;; Which world-held Futures were done at the cut: the fork policy shares
      ;; those and forks the others as pending-at-the-cut (`sci.fork`).

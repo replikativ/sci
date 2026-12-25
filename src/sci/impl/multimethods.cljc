@@ -124,29 +124,29 @@
           (fork-value [this] this)
 
           clojure.lang.IFn
-          (invoke [_] ((state-delegate (world/managed-value home registry state-slot))))
-          (invoke [_ a] ((state-delegate (world/managed-value home registry state-slot)) a))
-          (invoke [_ a b] ((state-delegate (world/managed-value home registry state-slot)) a b))
-          (invoke [_ a b c] ((state-delegate (world/managed-value home registry state-slot)) a b c))
-          (invoke [_ a b c d] ((state-delegate (world/managed-value home registry state-slot)) a b c d))
-          (invoke [_ a b c d e] ((state-delegate (world/managed-value home registry state-slot)) a b c d e))
-          (invoke [_ a b c d e f] ((state-delegate (world/managed-value home registry state-slot)) a b c d e f))
-          (invoke [_ a b c d e f g] ((state-delegate (world/managed-value home registry state-slot)) a b c d e f g))
-          (invoke [_ a b c d e f g h] ((state-delegate (world/managed-value home registry state-slot)) a b c d e f g h))
-          (invoke [_ a b c d e f g h i] ((state-delegate (world/managed-value home registry state-slot)) a b c d e f g h i))
-          (invoke [_ a b c d e f g h i j] ((state-delegate (world/managed-value home registry state-slot)) a b c d e f g h i j))
-          (invoke [_ a b c d e f g h i j k] ((state-delegate (world/managed-value home registry state-slot)) a b c d e f g h i j k))
-          (invoke [_ a b c d e f g h i j k l] ((state-delegate (world/managed-value home registry state-slot)) a b c d e f g h i j k l))
-          (invoke [_ a b c d e f g h i j k l m] ((state-delegate (world/managed-value home registry state-slot)) a b c d e f g h i j k l m))
-          (invoke [_ a b c d e f g h i j k l m n] ((state-delegate (world/managed-value home registry state-slot)) a b c d e f g h i j k l m n))
-          (invoke [_ a b c d e f g h i j k l m n o] ((state-delegate (world/managed-value home registry state-slot)) a b c d e f g h i j k l m n o))
-          (invoke [_ a b c d e f g h i j k l m n o p] ((state-delegate (world/managed-value home registry state-slot)) a b c d e f g h i j k l m n o p))
-          (invoke [_ a b c d e f g h i j k l m n o p q] ((state-delegate (world/managed-value home registry state-slot)) a b c d e f g h i j k l m n o p q))
-          (invoke [_ a b c d e f g h i j k l m n o p q r] ((state-delegate (world/managed-value home registry state-slot)) a b c d e f g h i j k l m n o p q r))
-          (invoke [_ a b c d e f g h i j k l m n o p q r s] ((state-delegate (world/managed-value home registry state-slot)) a b c d e f g h i j k l m n o p q r s))
-          (invoke [_ a b c d e f g h i j k l m n o p q r s t] ((state-delegate (world/managed-value home registry state-slot)) a b c d e f g h i j k l m n o p q r s t))
-          (applyTo [_ args]
-            (apply (state-delegate (world/managed-value home registry state-slot)) args)))
+          (invoke [this] ((state-delegate (world/keeping this (world/managed-value home registry state-slot)))))
+          (invoke [this a] ((state-delegate (world/keeping this (world/managed-value home registry state-slot))) a))
+          (invoke [this a b] ((state-delegate (world/keeping this (world/managed-value home registry state-slot))) a b))
+          (invoke [this a b c] ((state-delegate (world/keeping this (world/managed-value home registry state-slot))) a b c))
+          (invoke [this a b c d] ((state-delegate (world/keeping this (world/managed-value home registry state-slot))) a b c d))
+          (invoke [this a b c d e] ((state-delegate (world/keeping this (world/managed-value home registry state-slot))) a b c d e))
+          (invoke [this a b c d e f] ((state-delegate (world/keeping this (world/managed-value home registry state-slot))) a b c d e f))
+          (invoke [this a b c d e f g] ((state-delegate (world/keeping this (world/managed-value home registry state-slot))) a b c d e f g))
+          (invoke [this a b c d e f g h] ((state-delegate (world/keeping this (world/managed-value home registry state-slot))) a b c d e f g h))
+          (invoke [this a b c d e f g h i] ((state-delegate (world/keeping this (world/managed-value home registry state-slot))) a b c d e f g h i))
+          (invoke [this a b c d e f g h i j] ((state-delegate (world/keeping this (world/managed-value home registry state-slot))) a b c d e f g h i j))
+          (invoke [this a b c d e f g h i j k] ((state-delegate (world/keeping this (world/managed-value home registry state-slot))) a b c d e f g h i j k))
+          (invoke [this a b c d e f g h i j k l] ((state-delegate (world/keeping this (world/managed-value home registry state-slot))) a b c d e f g h i j k l))
+          (invoke [this a b c d e f g h i j k l m] ((state-delegate (world/keeping this (world/managed-value home registry state-slot))) a b c d e f g h i j k l m))
+          (invoke [this a b c d e f g h i j k l m n] ((state-delegate (world/keeping this (world/managed-value home registry state-slot))) a b c d e f g h i j k l m n))
+          (invoke [this a b c d e f g h i j k l m n o] ((state-delegate (world/keeping this (world/managed-value home registry state-slot))) a b c d e f g h i j k l m n o))
+          (invoke [this a b c d e f g h i j k l m n o p] ((state-delegate (world/keeping this (world/managed-value home registry state-slot))) a b c d e f g h i j k l m n o p))
+          (invoke [this a b c d e f g h i j k l m n o p q] ((state-delegate (world/keeping this (world/managed-value home registry state-slot))) a b c d e f g h i j k l m n o p q))
+          (invoke [this a b c d e f g h i j k l m n o p q r] ((state-delegate (world/keeping this (world/managed-value home registry state-slot))) a b c d e f g h i j k l m n o p q r))
+          (invoke [this a b c d e f g h i j k l m n o p q r s] ((state-delegate (world/keeping this (world/managed-value home registry state-slot))) a b c d e f g h i j k l m n o p q r s))
+          (invoke [this a b c d e f g h i j k l m n o p q r s t] ((state-delegate (world/keeping this (world/managed-value home registry state-slot))) a b c d e f g h i j k l m n o p q r s t))
+          (applyTo [this args]
+            (apply (state-delegate (world/keeping this (world/managed-value home registry state-slot))) args)))
 
         :cljs
         (deftype SciMultiFn [home registry state-slot]
@@ -206,8 +206,10 @@
           (-hash [this] (goog/getUid this))))
 
      (defn- sci-multifn-state [^SciMultiFn multifn]
-       (world/managed-value (.-home multifn) (.-registry multifn)
-                            (.-state-slot multifn)))
+       (world/keeping
+        multifn
+        (world/managed-value (.-home multifn) (.-registry multifn)
+                             (.-state-slot multifn))))
 
      (defn- mutate-sci-multifn! [^SciMultiFn multifn mutation]
        (world/managed-swap!
