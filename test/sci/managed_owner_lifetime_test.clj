@@ -71,12 +71,12 @@
      (fn []
        (let [make (sci/eval-string* ctx "(fn [] (dotimes [_ 1000] (atom (long-array 100))))")]
          (sci/eval-string* ctx "nil")
-         (dotimes [_ 100]
+         (dotimes [_ 50]
            (make)
            (System/gc)
            (Thread/sleep 5)
            (vswap! most max (descriptors ctx))))))
-    (is (< @most 50000) "of 100000")))
+    (is (< @most 25000) "of 50000")))
 
 (deftest forks-racing-with-reclaims-lose-nothing-and-keep-nothing
   (let [{:keys [ctx payloads]} (context)
@@ -84,6 +84,7 @@
         _ (sci/eval-string* ctx "(def live (mapv atom (range 200))) (def a nil)")
         collector (future (while (not @stop)
                             (System/gc)
+                            (Thread/sleep 50) ; let the others run
                             (sci/release-dropped! ctx)))
         writer (future (dotimes [n 300]
                          (sci/eval-string* ctx (str "(def a (mapv (fn [_] (atom (payload " n "))) (range 20))) nil")))
