@@ -15,7 +15,8 @@ SCI is used in [babashka](https://github.com/babashka/babashka),
 Values that cross from a forkable context to the host are no longer copied.
 A collection without interpreted functions is returned as it is, and otherwise
 only the entries that contain one are replaced. The result keeps sharing
-structure with the program's data, and large results return much faster.
+structure with the program's data, and large results return much faster
+([#5](https://github.com/replikativ/sci/pull/5)).
 
 ## 0.15.60-replikativ.4
 
