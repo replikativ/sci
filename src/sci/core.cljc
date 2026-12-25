@@ -507,11 +507,12 @@
    with mutable fields that the host's collector found unreachable, in all
    contexts related to `ctx` by forking. SCI does this whenever an evaluation
    ends and while one makes many of them. A host that measures memory calls it
-   between two collections. JVM only; elsewhere, and for a standard context, it
+   between two collections: it finds everything that the first one cleared, at
+   the cost of a look at each such object. JVM only; elsewhere, and for a standard context, it
    does nothing."
   [ctx]
   #?(:clj (when-let [^sci.impl.world.DenseWorld world (:sci.impl/world ctx)]
-            (world/reclaim! (.-registry world))))
+            (world/reclaim! (.-registry world) true)))
   nil)
 
 (defn fork-recovery?

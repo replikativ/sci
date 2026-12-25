@@ -618,7 +618,7 @@
      :default (vswap! (.-in-flight world) inc)))
 
 (defn- leave-world! [^DenseWorld world]
-  #?(:clj (reclaim! (.-registry world)))
+  #?(:clj (reclaim! (.-registry world) false))
   (when (zero? #?(:clj (.decrementAndGet ^java.util.concurrent.atomic.AtomicLong (.-in-flight world))
                   :default (vswap! (.-in-flight world) dec)))
     (when-not @(.-open? world)
@@ -1200,10 +1200,13 @@
       them, and a world that is never forked would keep the values of every atom
       its code let go of. Costs a look at an empty queue when nothing was
       collected. Never waits: while a world is being copied the descriptors stay
-      for the next call."
-     [registry]
+      for the next call.
+      The JVM clears a weak reference during a collection and queues it a while
+      later. With `look?` the owners themselves are looked at instead, for a
+      caller that comes right after a collection."
+     [registry look?]
      (let [{:keys [^ReferenceQueue queue ^WeakHashMap worlds last pending]} (reclaimer registry)]
-       (when (or (.poll queue) @pending)
+       (when (or look? (.poll queue) @pending)
          (while (.poll queue))
          (reset! pending false)
          (let [{:keys [managed-descriptors next-managed]} @registry
@@ -1224,7 +1227,7 @@
   [registry managed-index]
   #?(:clj (when (<= (quot (count (:managed-descriptors @registry)) 8)
                     (- managed-index @(:last (reclaimer registry))))
-            (reclaim! registry))
+            (reclaim! registry false))
      :default nil))
 
 (defn register-managed!
