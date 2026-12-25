@@ -10,7 +10,7 @@ SCI is used in [babashka](https://github.com/babashka/babashka),
 [joyride](https://github.com/BetterThanTomorrow/joyride/) and many
 [other](https://github.com/babashka/sci#projects-using-sci) projects.
 
-## Unreleased
+## 0.15.60-replikativ.5
 
 Values that cross from a forkable context to the host are no longer copied.
 A collection without interpreted functions is returned as it is, and otherwise
