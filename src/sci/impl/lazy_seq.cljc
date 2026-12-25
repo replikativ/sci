@@ -40,7 +40,7 @@
   (-seq-meta-clone [this m])
   (-seq-realized? [this]))
 
-(defn- sequence-data? [value]
+(defn sequence-data? [value]
   #?(:clj (or (instance? sci.impl.lazy_seq.ISequenceData value)
                ;; Protocol extensions remain supported and are observed live.
                ;; Without extensions, a negative satisfies? walks/allocates the

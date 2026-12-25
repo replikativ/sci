@@ -1681,6 +1681,69 @@
           (is (= 1 (sci/eval-string* parent "@counter")))
           (is (= 11 (sci/eval-string* child "@counter"))))))))
 
+(defrecord HostRecord [a b])
+
+(deftest host-result-shares-unchanged-data-test
+  (let [ctx (tu/forkable-init nil)
+        pass (sci/eval-string* ctx "(fn [x] x)")]
+    (testing "a collection without interpreted functions is returned as it is"
+      (doseq [value [[1 [2 "a"] {:b #{:c}}]
+                     {:a {:b [1 2]} "c" nil}
+                     #{1 [2]}
+                     '(1 (2))
+                     (sorted-map 2 :b 1 :a)
+                     (sorted-set 3 1 2)
+                     (first {:k :v})
+                     (subvec [1 2 3] 1)
+                     (with-meta [1] {:m 1})
+                     (->HostRecord 1 [2])
+                     [] {} #{} ()]]
+        (is (identical? value (pass value)) (pr-str value))))
+    (testing "data that the program keeps is shared between results"
+      (sci/eval-string* ctx "(def state (atom {:fixed (vec (range 100)) :n 0}))
+                             (defn step [] (swap! state update :n inc))")
+      (let [step (sci/eval-string* ctx "step")
+            a (step) b (step)]
+        (is (= [1 2] (map :n [a b])))
+        (is (identical? (:fixed a) (:fixed b)))))))
+
+(deftest host-result-binds-nested-functions-test
+  (let [parent (tu/forkable-init nil)]
+    (sci/eval-string* parent "(def counter (atom 0))
+                              (defn bump! [] (swap! counter inc))
+                              (defrecord R [f plain])
+                              (def plain {:untouched [1 2 3]})")
+    (let [child (sci/fork parent)
+          plain (sci/eval-string* child "plain")
+          calls (atom 0)
+          bumps-child (fn [f]
+                        (is (= (swap! calls inc) (f)))
+                        (is (= @calls (sci/eval-string* child "@counter")))
+                        (is (= 0 (sci/eval-string* parent "@counter"))))]
+      (doseq [[code find-f find-plain]
+              [["[plain bump!]" second first]
+               ["{:f bump! :plain plain}" :f :plain]
+               ["{:deep [{:f bump!}] :plain plain}" #(-> % :deep first :f) :plain]
+               ["(list plain bump!)" second first]
+               ["#{plain bump!}" #(first (filter fn? %)) #(first (filter map? %))]
+               ["{bump! 1 :plain plain}" #(first (filter fn? (keys %))) :plain]
+               ["{{:key bump!} 1 :plain plain}" #(:key (first (filter map? (keys %)))) :plain]
+               ["(->R bump! plain)" :f :plain]
+               ["(sorted-map 1 bump! 2 plain)" #(get % 1) #(get % 2)]
+               ;; Lazy sequences are not bound to a world on ClojureDart.
+               #?@(:cljd [] :default [["(map identity [plain bump!])" second first]])]]
+        (testing code
+          (let [result (sci/eval-string* child code)]
+            (bumps-child (find-f result))
+            (is (identical? plain (find-plain result))))))
+      (testing "the container keeps its kind and metadata"
+        (is (= {:m 1} (meta (sci/eval-string* child "(with-meta [bump!] {:m 1})"))))
+        (is (= {:m 1} (meta (sci/eval-string* child "(with-meta #{bump!} {:m 1})"))))
+        (is (= {:m 1} (meta (sci/eval-string* child "(with-meta (list bump!) {:m 1})"))))
+        (is (= {:m 1} (meta (sci/eval-string* child "(with-meta {bump! 1} {:m 1})"))))
+        (is (record? (sci/eval-string* child "(->R bump! 1)")))
+        (is (= [3 2 1] (keys (sci/eval-string* child "(sorted-map-by > 1 bump! 2 bump! 3 bump!)"))))))))
+
 (deftest host-mutated-forked-var-test
   (let [parent (tu/forkable-init nil)]
     (sci/eval-string* parent "(def x 1)")

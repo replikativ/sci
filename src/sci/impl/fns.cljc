@@ -109,10 +109,53 @@
                              ;; discarded world alive while awaiting that.
                              :world-ref (metadata-reference target)})))))
 
+(defn- contextualize-vector [ctx value]
+  (let [n (count value)]
+    (loop [i 0 out value]
+      (if (< i n)
+        (let [x (nth value i)
+              context-x (contextualize ctx x)]
+          (recur (inc i)
+                 (if (identical? context-x x) out (assoc out i context-x))))
+        out))))
+
+(defn- contextualize-map
+  "One pass over maps and records. Only entries with something to bind are
+  replaced, so type, metadata, comparator and record fields are kept."
+  [ctx value]
+  (reduce-kv (fn [m k v]
+               (let [context-k (contextualize ctx k)
+                     context-v (contextualize ctx v)]
+                 (cond
+                   (not (identical? context-k k))
+                   (-> m (dissoc k) (assoc context-k context-v))
+
+                   (not (identical? context-v v))
+                   (assoc m k context-v)
+
+                   :else m)))
+             value value))
+
+(defn- contextualize-elements
+  "The contextualized elements of `value`, or nil when none of them changed."
+  [ctx value]
+  (let [changed? (volatile! false)
+        elements (mapv (fn [x]
+                         (let [context-x (contextualize ctx x)]
+                           (when-not (identical? context-x x)
+                             (vreset! changed? true))
+                           context-x))
+                       value)]
+    (when @changed? elements)))
+
 (defn contextualize
   "Bind an interpreted function result to `ctx` for direct host invocation.
   Calls made from managed SCI evaluation still select the active related
-  descendant in the generated function body."
+  descendant in the generated function body.
+
+  Runs on every value that crosses to the host. A collection that contains
+  nothing to bind is returned as it is, so the host keeps sharing structure
+  with the program's data."
   [ctx value]
   ;; Dart Expando only accepts non-primitive, non-null objects. Generated SCI
   ;; functions are native functions on every target, so this is also a cheap
@@ -124,37 +167,25 @@
         info
         (contextualize-function ctx value info)
 
-        (satisfies? lazyseq/ISequenceData value)
+        ;; Not `satisfies?`: a negative one is slow on the JVM.
+        (lazyseq/sequence-data? value)
         (lazyseq/contextualize ctx value contextualize)
 
         (vector? value)
-        (with-meta (mapv #(contextualize ctx %) value) (meta value))
+        (contextualize-vector ctx value)
 
         (map? value)
-        (if (record? value)
-          (reduce-kv (fn [m k v]
-                       (let [context-k (contextualize ctx k)
-                             context-v (contextualize ctx v)]
-                         (if (identical? context-k k)
-                           (assoc m k context-v)
-                           (-> m
-                               (dissoc k)
-                               (assoc context-k context-v)))))
-                     value value)
-          (with-meta
-            (reduce-kv (fn [m k v]
-                         (assoc m (contextualize ctx k)
-                                (contextualize ctx v)))
-                       (empty value) value)
-            (meta value)))
+        (contextualize-map ctx value)
 
         (set? value)
-        (with-meta (into (empty value) (map #(contextualize ctx %)) value)
-          (meta value))
+        (if-let [elements (contextualize-elements ctx value)]
+          (with-meta (into (empty value) elements) (meta value))
+          value)
 
         (list? value)
-        (with-meta (apply list (map #(contextualize ctx %) value))
-          (meta value))
+        (if-let [elements (contextualize-elements ctx value)]
+          (with-meta (apply list elements) (meta value))
+          value)
 
         (seq? value)
         (lazyseq/contextualize ctx value contextualize)
