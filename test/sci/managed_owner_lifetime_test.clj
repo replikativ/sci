@@ -50,6 +50,17 @@
         (is (alive? payloads :kept))
         (is (true? (sci/eval-string* ctx "(some? @kept)")))))))
 
+(deftest the-host-need-not-wait-for-the-jvm-to-queue-what-it-collected
+  (let [{:keys [ctx payloads]} (context)]
+    (sci/eval-string* ctx "(def a (atom (payload :x))) (def a nil)")
+    ;; As right after a collection: cleared, and not queued yet.
+    (doseq [{:keys [owner-ref]} (vals (:managed-descriptors @(.-registry ^sci.impl.world.DenseWorld (:sci.impl/world ctx))))]
+      (.clear ^WeakReference owner-ref))
+    (sci/release-dropped! ctx)
+    (is (zero? (descriptors ctx)))
+    (System/gc)
+    (is (not (alive? payloads :x)))))
+
 (deftest a-fork-keeps-what-it-still-uses
   (let [{:keys [ctx payloads]} (context)]
     (sci/eval-string* ctx "(def a (atom (payload :x))) nil")
