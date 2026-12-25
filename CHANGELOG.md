@@ -12,6 +12,11 @@ SCI is used in [babashka](https://github.com/babashka/babashka),
 
 ## Unreleased
 
+A forkable world releases the values of atoms, delays, promises, multimethods
+and instances with mutable fields once the program has dropped them, also when
+the world is never forked. Before, only a fork cleared them, so a long session
+kept the value of every atom it ever made. An atom whose own value refers back
+to it is still kept until the interpreter goes away.
 Values that cross from a forkable context to the host are no longer copied.
 A collection without interpreted functions is returned as it is, and otherwise
 only the entries that contain one are replaced. The result keeps sharing

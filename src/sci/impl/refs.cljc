@@ -52,55 +52,55 @@
       :clj
       [clojure.lang.IDeref
        (deref [this]
-         (atom-value home registry value-slot))
+         (world/keeping this (atom-value home registry value-slot)))
 
        clojure.lang.IAtom2
        (reset [this new-value]
-         (atom-reset! this home registry value-slot control-slot new-value))
+         (world/keeping this (atom-reset! this home registry value-slot control-slot new-value)))
        (compareAndSet [this old-value new-value]
-         (atom-compare-and-set! this home registry value-slot control-slot
-                                old-value new-value))
+         (world/keeping this (atom-compare-and-set! this home registry value-slot control-slot
+                                old-value new-value)))
        (swap [this f]
-         (atom-swap! this home registry value-slot control-slot f nil))
+         (world/keeping this (atom-swap! this home registry value-slot control-slot f nil)))
        (swap [this f x]
-         (atom-swap! this home registry value-slot control-slot f [x]))
+         (world/keeping this (atom-swap! this home registry value-slot control-slot f [x])))
        (swap [this f x y]
-         (atom-swap! this home registry value-slot control-slot f [x y]))
+         (world/keeping this (atom-swap! this home registry value-slot control-slot f [x y])))
        (swap [this f x y more]
-         (atom-swap! this home registry value-slot control-slot f
-                     (list* x y more)))
+         (world/keeping this (atom-swap! this home registry value-slot control-slot f
+                     (list* x y more))))
        (resetVals [this new-value]
-         (atom-reset-vals! this home registry value-slot control-slot new-value))
+         (world/keeping this (atom-reset-vals! this home registry value-slot control-slot new-value)))
        (swapVals [this f]
-         (atom-swap-vals! this home registry value-slot control-slot f nil))
+         (world/keeping this (atom-swap-vals! this home registry value-slot control-slot f nil)))
        (swapVals [this f x]
-         (atom-swap-vals! this home registry value-slot control-slot f [x]))
+         (world/keeping this (atom-swap-vals! this home registry value-slot control-slot f [x])))
        (swapVals [this f x y]
-         (atom-swap-vals! this home registry value-slot control-slot f [x y]))
+         (world/keeping this (atom-swap-vals! this home registry value-slot control-slot f [x y])))
        (swapVals [this f x y more]
-         (atom-swap-vals! this home registry value-slot control-slot f
-                          (list* x y more)))
+         (world/keeping this (atom-swap-vals! this home registry value-slot control-slot f
+                          (list* x y more))))
 
        clojure.lang.IReference
        (meta [this]
-         (atom-meta home registry control-slot))
+         (world/keeping this (atom-meta home registry control-slot)))
        (alterMeta [this f args]
-         (atom-alter-meta! home registry control-slot f args))
+         (world/keeping this (atom-alter-meta! home registry control-slot f args)))
        (resetMeta [this m]
-         (atom-reset-meta! home registry control-slot m))
+         (world/keeping this (atom-reset-meta! home registry control-slot m)))
 
        clojure.lang.IRef
        (setValidator [this validator]
-         (atom-set-validator! this home registry value-slot control-slot validator))
+         (world/keeping this (atom-set-validator! this home registry value-slot control-slot validator)))
        (getValidator [this]
-         (atom-validator home registry control-slot))
+         (world/keeping this (atom-validator home registry control-slot)))
        (getWatches [this]
-         (atom-watches home registry control-slot))
+         (world/keeping this (atom-watches home registry control-slot)))
        (addWatch [this key f]
-         (atom-add-watch! home registry control-slot key f)
+         (world/keeping this (atom-add-watch! home registry control-slot key f))
          this)
        (removeWatch [this key]
-         (atom-remove-watch! home registry control-slot key)
+         (world/keeping this (atom-remove-watch! home registry control-slot key))
          this)]
 
       :cljs
@@ -355,9 +355,9 @@
        (-realized? [_] (delay-realized? home registry state-slot))]
       :clj
       [clojure.lang.IDeref
-       (deref [_] (delay-value home registry state-slot))
+       (deref [this] (world/keeping this (delay-value home registry state-slot)))
        clojure.lang.IPending
-       (isRealized [_] (delay-realized? home registry state-slot))]
+       (isRealized [this] (world/keeping this (delay-realized? home registry state-slot)))]
       :cljs
       [IDeref
        (-deref [_] (delay-value home registry state-slot))
@@ -442,17 +442,17 @@
        (fork-value [this] this)
 
        clojure.lang.IDeref
-       (deref [_]
-         (promise-value home registry state-slot signal))
+       (deref [this]
+         (world/keeping this (promise-value home registry state-slot signal)))
 
        clojure.lang.IBlockingDeref
-       (deref [_ timeout-ms timeout-val]
-         (promise-value-with-timeout
-          home registry state-slot signal timeout-ms timeout-val))
+       (deref [this timeout-ms timeout-val]
+         (world/keeping this (promise-value-with-timeout
+                              home registry state-slot signal timeout-ms timeout-val)))
 
        clojure.lang.IPending
-       (isRealized [_]
-         (promise-realized? home registry state-slot)))
+       (isRealized [this]
+         (world/keeping this (promise-realized? home registry state-slot))))
 
      (defn sci-promise? [x]
        (instance? SciPromise x))
@@ -514,13 +514,15 @@
      (defn deliver* [p value]
        (if (sci-promise? p)
          (let [^SciPromise p p]
-           (world/managed-swap!
-            (.-home p) (.-registry p) (.-state-slot p)
-            (fn [state]
-              (if (delivered-promise-state? state)
-                state
-                (DeliveredPromiseState. value)))
-            nil (fn [_ _] nil) (fn [_ _ _ _] nil))
+           (world/keeping
+            p
+            (world/managed-swap!
+             (.-home p) (.-registry p) (.-state-slot p)
+             (fn [state]
+               (if (delivered-promise-state? state)
+                 state
+                 (DeliveredPromiseState. value)))
+             nil (fn [_ _] nil) (fn [_ _ _ _] nil)))
            (locking (.-signal p)
              (.notifyAll ^Object (.-signal p)))
            p)
@@ -542,8 +544,10 @@
 (defn get-validator* [ref]
   (if (sci-atom? ref)
     (let [^SciAtom ref ref]
-      (atom-validator (.-home ref) (.-registry ref)
-                      (.-control-slot ref)))
+      (world/keeping
+       ref
+       (atom-validator (.-home ref) (.-registry ref)
+                       (.-control-slot ref))))
     (get-validator ref)))
 
 (defn set-validator!* [ref validator]
@@ -557,13 +561,17 @@
 (defn alter-meta!* [ref f & args]
   (if (sci-atom? ref)
     (let [^SciAtom ref ref]
-      (atom-alter-meta! (.-home ref) (.-registry ref)
-                        (.-control-slot ref) f args))
+      (world/keeping
+       ref
+       (atom-alter-meta! (.-home ref) (.-registry ref)
+                         (.-control-slot ref) f args)))
     (apply alter-meta! ref f args)))
 
 (defn reset-meta!* [ref m]
   (if (sci-atom? ref)
     (let [^SciAtom ref ref]
-      (atom-reset-meta! (.-home ref) (.-registry ref)
-                        (.-control-slot ref) m))
+      (world/keeping
+       ref
+       (atom-reset-meta! (.-home ref) (.-registry ref)
+                         (.-control-slot ref) m)))
     (reset-meta! ref m)))
