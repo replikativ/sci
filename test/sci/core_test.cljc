@@ -1730,7 +1730,8 @@
                ["{{:key bump!} 1 :plain plain}" #(:key (first (filter map? (keys %)))) :plain]
                ["(->R bump! plain)" :f :plain]
                ["(sorted-map 1 bump! 2 plain)" #(get % 1) #(get % 2)]
-               ["(map identity [plain bump!])" second first]]]
+               ;; Lazy sequences are not bound to a world on ClojureDart.
+               #?@(:cljd [] :default [["(map identity [plain bump!])" second first]])]]
         (testing code
           (let [result (sci/eval-string* child code)]
             (bumps-child (find-f result))
