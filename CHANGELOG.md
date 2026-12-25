@@ -10,7 +10,7 @@ SCI is used in [babashka](https://github.com/babashka/babashka),
 [joyride](https://github.com/BetterThanTomorrow/joyride/) and many
 [other](https://github.com/babashka/sci#projects-using-sci) projects.
 
-## Unreleased
+## 0.15.60-replikativ.5
 
 A forkable world releases the values of atoms, delays, promises, multimethods
 and instances with mutable fields once the program has dropped them, also when
