@@ -10,7 +10,7 @@ SCI is used in [babashka](https://github.com/babashka/babashka),
 [joyride](https://github.com/BetterThanTomorrow/joyride/) and many
 [other](https://github.com/babashka/sci#projects-using-sci) projects.
 
-## Unreleased
+## 0.15.60-replikativ.6
 
 `release-dropped!` finds every dropped object right after a collection. Before,
 it could miss them for some milliseconds, until the JVM had queued them.
