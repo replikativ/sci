@@ -61,6 +61,23 @@
     (System/gc)
     (is (not (alive? payloads :x)))))
 
+(deftest nothing-is-kept-of-collected-lazy-values
+  (let [{:keys [ctx]} (context)
+        ^sci.impl.world.DenseWorld world (:sci.impl/world ctx)
+        ;; reachable from nothing but the world
+        index (fn [] (WeakReference. @@(.-lazy-caches world)))]
+    (sci/eval-string* ctx "(def kept (map inc (range 100))) (first kept)
+                           (dotimes [i 20000] (first (map inc [i])))")
+    (let [^WeakReference before (index)]
+      (System/gc)
+      (sci/release-dropped! ctx)
+      (System/gc)
+      (is (nil? (.get before)) "the entries of 20,000, and the table that had room for them")
+      (is (> 100 (.size ^java.util.Map (.get ^WeakReference (index))))))
+    (testing "and what is alive still forks"
+      (let [child (sci/fork ctx)]
+        (is (= 5050 (sci/eval-string* child "(reduce + kept)") (sci/eval-string* ctx "(reduce + kept)")))))))
+
 (deftest a-fork-keeps-what-it-still-uses
   (let [{:keys [ctx payloads]} (context)]
     (sci/eval-string* ctx "(def a (atom (payload :x))) nil")

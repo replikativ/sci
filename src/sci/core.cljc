@@ -508,11 +508,13 @@
    contexts related to `ctx` by forking. SCI does this whenever an evaluation
    ends and while one makes many of them. A host that measures memory calls it
    between two collections: it finds everything that the first one cleared, at
-   the cost of a look at each such object. JVM only; elsewhere, and for a standard context, it
-   does nothing."
+   the cost of a look at each such object, and lets go of what is kept to find
+   lazy values that are gone. It may wait a moment for the JVM. JVM only;
+   elsewhere, and for a standard context, it does nothing."
   [ctx]
   #?(:clj (when-let [^sci.impl.world.DenseWorld world (:sci.impl/world ctx)]
-            (world/reclaim! (.-registry world) true)))
+            (world/reclaim! (.-registry world) true)
+            (world/release-dead-owners! (.-registry world))))
   nil)
 
 (defn fork-recovery?
