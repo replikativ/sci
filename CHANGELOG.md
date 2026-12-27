@@ -10,6 +10,12 @@ SCI is used in [babashka](https://github.com/babashka/babashka),
 [joyride](https://github.com/BetterThanTomorrow/joyride/) and many
 [other](https://github.com/babashka/sci#projects-using-sci) projects.
 
+## 0.15.60-replikativ.7
+
+`release-dropped!` also lets go of the index entries of collected lazy values.
+Before, a world kept them until its next evaluation that made a lazy value: 20 MB
+after one that had made some hundred thousand.
+
 ## 0.15.60-replikativ.6
 
 `release-dropped!` finds every dropped object right after a collection. Before,

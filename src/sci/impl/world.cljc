@@ -415,8 +415,10 @@
                 (vreset! holder new))))))))
   world)
 
-(defn- new-world-cache-index []
-  #?(:clj (WeakHashMap.)
+(defn- new-world-cache-index
+  "On the JVM a volatile with a WeakHashMap, see `renew-index!`."
+  []
+  #?(:clj (volatile! (WeakHashMap.))
      :cljs
      (when (and (exists? js/WeakRef) (exists? js/WeakMap))
        (let [refs (js/Set.)]
@@ -507,7 +509,7 @@
     (throw (ex-info "This host has no weak cache-owner support."
                     {:type ::weak-cache-owners-unavailable})))
   #?(:clj
-     (locking index (.put ^WeakHashMap index owner true))
+     (locking index (.put ^WeakHashMap @index owner true))
      :cljs
      (when-not (.has (:by-owner index) owner)
        (let [ref (js/WeakRef. owner)
@@ -559,7 +561,7 @@
 (defn- index-owners [index]
   #?(:clj
      (if index
-       (locking index (vec (.keySet ^WeakHashMap index)))
+       (locking index (vec (.keySet ^WeakHashMap @index)))
        [])
      :cljs
      (if index
@@ -574,6 +576,41 @@
          @owners)
        [])
      :cljd []))
+
+#?(:clj
+   (defn- renew-index!
+     "Give `index` a map of only the owners that are alive. A WeakHashMap keeps
+      the entries of collected owners until it is used again, and its table for
+      good: megabytes when an evaluation made many lazy values and nothing ran
+      since. The JVM itself holds such an entry until it has queued it, so wait
+      for that, at most until `deadline` (System/nanoTime)."
+     [index deadline]
+     (let [[^WeakHashMap old alive]
+           (locking index
+             (let [owners (vec (.keySet ^WeakHashMap @index)) old @index
+                   new (WeakHashMap.)]
+               (doseq [owner owners] (.put new owner true))
+               (vreset! index new)
+               [old (count owners)]))]
+       ;; nobody else has `old` any more; its size counts what is not queued yet
+       (while (and (< (long alive) (.size old))
+                   (neg? (- (System/nanoTime) (long deadline)))
+                   (try (Thread/sleep 1) true
+                        (catch InterruptedException _
+                          (.interrupt (Thread/currentThread))
+                          false)))))))
+
+#?(:clj
+   (defn release-dead-owners!
+     "Let go of what the lineage of `registry` keeps of collected lazy values,
+      see `renew-index!`. May wait for a moment: not for a caller with locks."
+     [registry]
+     (let [deadline (+ (System/nanoTime) 200000000)
+           ^WeakHashMap worlds (:worlds (reclaimer registry))]
+       (doseq [^DenseWorld world (locking worlds (vec (.keySet worlds)))
+               :let [index (.-lazy-caches world)]
+               :when (realized? index)]
+         (renew-index! @index deadline)))))
 
 (defn world-cache-owners
   "Snapshot the lineage-wide extension hooks and this world's built-in
