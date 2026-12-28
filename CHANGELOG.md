@@ -44,6 +44,13 @@ of exact immutable classes and compiled fn classes skip the forker's memo
 with about 1150 vars takes about 43 µs instead of about 330 µs
 ([#4](https://github.com/replikativ/sci/pull/4)).
 
+- `merge-opts` keeps the context's `clojure.core/global-hierarchy` and
+  `*loaded-libs*` Vars instead of creating new ones: a `derive` and the
+  loaded libs survive it (the loaded libs also count the namespaces the
+  environment had, as before). In a forkable lineage, which keeps every Var
+  it registers for its lifetime, repeated `merge-opts` calls no longer add
+  two Vars and a ref each.
+
 ## 0.15.60-replikativ.3
 
 Fork and retirement now visit built-in lazy caches with realizations in the
